@@ -17,27 +17,36 @@ QString normalizeForPathParsing(const QString &path)
 }
 QString resolveToolPath(const QStringList &toolNames)
 {
+    // The copy shipped with this program first: a different version on PATH
+    // must not be picked over it. The Linux packages start through their
+    // bundled loader, which makes applicationDirPath() usr/lib; their
+    // launchers export the real binary dir (see exportdialog.cpp).
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QStringList candidateDirs = {
+        QDir(appDir).filePath(QStringLiteral(".")),
+        QDir(appDir).filePath(QStringLiteral("..")),
+        QDir(appDir).filePath(QStringLiteral("../bin")),
+        QDir(appDir).filePath(QStringLiteral("../../bin"))
+    };
+    const QString bundledBinDir = qEnvironmentVariable("TBC_TOOLS_APP_BIN_DIR");
+    if (!bundledBinDir.isEmpty()) {
+        candidateDirs.prepend(bundledBinDir);
+    }
+
+    for (const QString &dir : candidateDirs) {
+        for (const QString &name : toolNames) {
+            // A file: a directory of the same name also "exists"
+            const QString localCandidate = QDir(dir).filePath(name);
+            if (QFileInfo(localCandidate).isFile()) {
+                return localCandidate;
+            }
+        }
+    }
+
     for (const QString &name : toolNames) {
         const QString toolPath = QStandardPaths::findExecutable(name);
         if (!toolPath.isEmpty()) {
             return toolPath;
-        }
-    }
-
-    const QString appDir = QCoreApplication::applicationDirPath();
-    const QStringList candidateDirs = {
-        QStringLiteral("."),
-        QStringLiteral(".."),
-        QStringLiteral("../bin"),
-        QStringLiteral("../../bin")
-    };
-
-    for (const QString &dir : candidateDirs) {
-        for (const QString &name : toolNames) {
-            const QString localCandidate = QDir(appDir).filePath(dir + QLatin1Char('/') + name);
-            if (QFileInfo::exists(localCandidate)) {
-                return localCandidate;
-            }
         }
     }
 
@@ -113,6 +122,9 @@ QString metadataConversionDirectionArgument(MetadataConversionDirection directio
 QString resolveMetadataConverterPath()
 {
     const QStringList converterNames = {
+#if defined(Q_OS_WIN)
+        QStringLiteral("tbc-metadata-converter.exe"),
+#endif
         QStringLiteral("tbc-metadata-converter")
     };
 
@@ -152,24 +164,6 @@ QString defaultMetadataOutputPath(const QString &inputFilename, MetadataConversi
     }
 
     return QDir::toNativeSeparators(outputPath);
-}
-QString resolveExportDecodeMetadataPath()
-{
-    const QStringList toolNames = {
-        QStringLiteral("tbc-export-metadata")
-    };
-
-    return resolveToolPath(toolNames);
-}
-
-QString defaultExportDecodeMetadataOutputPath(const QString &inputFilename)
-{
-    const QString normalizedInput = normalizeForPathParsing(inputFilename);
-    QFileInfo info(normalizedInput);
-    if (info.suffix().compare(QStringLiteral("db"), Qt::CaseInsensitive) == 0) {
-        return QDir::toNativeSeparators(info.path() + QLatin1Char('/') + info.completeBaseName() + QStringLiteral(".export.json"));
-    }
-    return QDir::toNativeSeparators(normalizedInput + QStringLiteral(".export.json"));
 }
 
 bool runMetadataConverter(const QString &direction,
@@ -246,75 +240,6 @@ bool runMetadataConverter(MetadataConversionDirection direction,
             *errorMessage = stdErr.isEmpty() ? stdOut : stdErr;
             if (errorMessage->isEmpty()) {
                 *errorMessage = QObject::tr("tbc-metadata-converter failed with exit code %1.").arg(result.exitCode);
-            }
-        }
-        return false;
-    }
-
-    return true;
-}
-
-bool runExportDecodeMetadata(const QString &inputFilename,
-                             const QString &outputFilename,
-                             QString *errorMessage,
-                             QWidget *parent)
-{
-    return runExportDecodeMetadata(inputFilename,
-                                   outputFilename,
-                                   ExportDecodeMetadataOptions(),
-                                   errorMessage,
-                                   parent);
-}
-
-bool runExportDecodeMetadata(const QString &inputFilename,
-                             const QString &outputFilename,
-                             const ExportDecodeMetadataOptions &options,
-                             QString *errorMessage,
-                             QWidget *parent)
-{
-    const QString toolPath = resolveExportDecodeMetadataPath();
-    if (toolPath.isEmpty()) {
-        if (errorMessage) {
-            *errorMessage = QObject::tr("tbc-export-metadata not found in PATH or alongside the application.");
-        }
-        return false;
-    }
-
-    QStringList arguments;
-    if (options.debug) {
-        arguments << QStringLiteral("--debug");
-    }
-    if (options.quiet) {
-        arguments << QStringLiteral("--quiet");
-    }
-    arguments << QStringLiteral("--input-sqlite") << normalizePathForCurrentPlatform(inputFilename)
-              << QStringLiteral("--output-json") << normalizePathForCurrentPlatform(outputFilename);
-
-    const ProcessProgressRunner::Result result =
-        ProcessProgressRunner::run(toolPath, arguments, parent,
-                                   QObject::tr("Running tbc-export-metadata..."));
-
-    if (result.status == ProcessProgressRunner::Result::Cancelled) {
-        if (errorMessage) {
-            *errorMessage = QObject::tr("tbc-export-metadata was cancelled.");
-        }
-        return false;
-    }
-
-    if (result.status != ProcessProgressRunner::Result::Finished) {
-        if (errorMessage) {
-            *errorMessage = QObject::tr("tbc-export-metadata did not finish.");
-        }
-        return false;
-    }
-
-    if (result.exitStatus != QProcess::NormalExit || result.exitCode != 0) {
-        const QString stdErr = QString::fromLocal8Bit(result.standardError).trimmed();
-        const QString stdOut = QString::fromLocal8Bit(result.standardOutput).trimmed();
-        if (errorMessage) {
-            *errorMessage = stdErr.isEmpty() ? stdOut : stdErr;
-            if (errorMessage->isEmpty()) {
-                *errorMessage = QObject::tr("tbc-export-metadata failed with exit code %1.").arg(result.exitCode);
             }
         }
         return false;

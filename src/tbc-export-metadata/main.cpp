@@ -34,6 +34,8 @@
 #include "ffmetadata.h"
 #include "glossary_generated.h"
 #include "segmentsreport.h"
+#include "timecodecsv.h"
+#include "timecodetrack.h"
 #include "vitcffmetadata.h"
 #include "closedcaptions.h"
 #include "metadataconverter.h"
@@ -66,6 +68,9 @@ struct ExportCommandLineOptions {
     QCommandLineOption writeAudacityLabelsOption;
     QCommandLineOption writeFfmetadataOption;
     QCommandLineOption writeFfmpegVitcOption;
+    QCommandLineOption writeTimecodeCsvOption;
+    QCommandLineOption writeTimecodeMovOption;
+    QCommandLineOption writeTimecodeSrtOption;
     QCommandLineOption ffmetadataNoVitcTimecodeOption;
     QCommandLineOption ffmetadataStartOption;
     QCommandLineOption ffmetadataLengthOption;
@@ -114,13 +119,22 @@ struct ExportCommandLineOptions {
         writeFfmpegVitcOption("ffmpeg-vitc",
                               QCoreApplication::translate("main", "Write FFmpeg metadata=print-style VITC text"),
                               QCoreApplication::translate("main", "file")),
+        writeTimecodeCsvOption("timecode-csv",
+                               QCoreApplication::translate("main", "Write the per-frame timecode track rebuilt from VITC as CSV"),
+                               QCoreApplication::translate("main", "file")),
+        writeTimecodeMovOption("timecode-mov",
+                               QCoreApplication::translate("main", "Write the timecode track as a QuickTime file holding only a timecode track, one sample per unbroken run (for muxing into a MOV)"),
+                               QCoreApplication::translate("main", "file")),
+        writeTimecodeSrtOption("timecode-srt",
+                               QCoreApplication::translate("main", "Write the timecode track as SubRip text, one cue per frame (for muxing into an MKV)"),
+                               QCoreApplication::translate("main", "file")),
         ffmetadataNoVitcTimecodeOption("ffmetadata-no-vitc-timecode",
                                        QCoreApplication::translate("main", "Disable FFmpeg-style VITC timecode output in FFMETADATA")),
         ffmetadataStartOption("start",
-                              QCoreApplication::translate("main", "FFMETADATA / segments JSON export start frame (1-based)"),
+                              QCoreApplication::translate("main", "FFMETADATA, segments JSON and timecode track export start frame (1-based)"),
                               QCoreApplication::translate("main", "frame")),
         ffmetadataLengthOption("length",
-                               QCoreApplication::translate("main", "FFMETADATA / segments JSON export frame length"),
+                               QCoreApplication::translate("main", "FFMETADATA, segments JSON and timecode track export frame length"),
                                QCoreApplication::translate("main", "frames")),
         ffmetadataAllSegmentsOption("ffmetadata-all-segments",
                                     QCoreApplication::translate("main", "Write a chapter for every stored segment, disabled ones included (default: enabled segments only)")),
@@ -155,6 +169,9 @@ struct ExportCommandLineOptions {
         parser.addOption(writeAudacityLabelsOption);
         parser.addOption(writeFfmetadataOption);
         parser.addOption(writeFfmpegVitcOption);
+        parser.addOption(writeTimecodeCsvOption);
+        parser.addOption(writeTimecodeMovOption);
+        parser.addOption(writeTimecodeSrtOption);
         parser.addOption(ffmetadataNoVitcTimecodeOption);
         parser.addOption(ffmetadataStartOption);
         parser.addOption(ffmetadataLengthOption);
@@ -383,6 +400,9 @@ int main(int argc, char *argv[])
                                   || parser.isSet(options.writeFfmetadataOption)
                                   || parser.isSet(options.writeFfmpegVitcOption)
                                   || parser.isSet(options.writeSegmentsJsonOption)
+                                  || parser.isSet(options.writeTimecodeCsvOption)
+                                  || parser.isSet(options.writeTimecodeMovOption)
+                                  || parser.isSet(options.writeTimecodeSrtOption)
                                   || parser.isSet(options.writeClosedCaptionsOption);
 
     if (!exportJsonRequested && !hasFormatExports) {
@@ -414,6 +434,15 @@ int main(int argc, char *argv[])
     TbcMetaData metaData;
     if (!metaData.read(inputFileName)) {
         qInfo() << "Unable to read metadata file";
+        return 1;
+    }
+
+    qint32 startFrame = -1;
+    qint32 lengthFrames = -1;
+    QString rangeErrorMessage;
+    if (!parsePositiveOption(parser, options.ffmetadataStartOption, &startFrame, &rangeErrorMessage)
+        || !parsePositiveOption(parser, options.ffmetadataLengthOption, &lengthFrames, &rangeErrorMessage)) {
+        qCritical() << rangeErrorMessage;
         return 1;
     }
 
@@ -455,15 +484,7 @@ int main(int argc, char *argv[])
     }
     if (parser.isSet(options.writeFfmetadataOption)) {
         const QString &fileName = parser.value(options.writeFfmetadataOption);
-        qint32 startFrame = -1;
-        qint32 lengthFrames = -1;
         const bool includeVitcTimecode = !parser.isSet(options.ffmetadataNoVitcTimecodeOption);
-        QString errorMessage;
-        if (!parsePositiveOption(parser, options.ffmetadataStartOption, &startFrame, &errorMessage)
-            || !parsePositiveOption(parser, options.ffmetadataLengthOption, &lengthFrames, &errorMessage)) {
-            qCritical() << errorMessage;
-            return 1;
-        }
         const FfmetadataSegmentMode segmentMode = parser.isSet(options.ffmetadataNoSegmentsOption)
                                                       ? FfmetadataSegmentMode::NoSegments
                                                   : parser.isSet(options.ffmetadataAllSegmentsOption)
@@ -487,14 +508,6 @@ int main(int argc, char *argv[])
     }
     if (parser.isSet(options.writeSegmentsJsonOption)) {
         const QString &fileName = parser.value(options.writeSegmentsJsonOption);
-        qint32 startFrame = -1;
-        qint32 lengthFrames = -1;
-        QString errorMessage;
-        if (!parsePositiveOption(parser, options.ffmetadataStartOption, &startFrame, &errorMessage)
-            || !parsePositiveOption(parser, options.ffmetadataLengthOption, &lengthFrames, &errorMessage)) {
-            qCritical() << errorMessage;
-            return 1;
-        }
         if (!writeSegmentsJson(metaData, fileName, inputFileName, startFrame, lengthFrames)) {
             qCritical() << "Failed to write output file:" << fileName;
             return 1;
@@ -503,6 +516,27 @@ int main(int argc, char *argv[])
     if (parser.isSet(options.writeFfmpegVitcOption)) {
         const QString &fileName = parser.value(options.writeFfmpegVitcOption);
         if (!writeVitcFfmetadataText(metaData, fileName)) {
+            qCritical() << "Failed to write output file:" << fileName;
+            return 1;
+        }
+    }
+    if (parser.isSet(options.writeTimecodeCsvOption)) {
+        const QString &fileName = parser.value(options.writeTimecodeCsvOption);
+        if (!writeTimecodeCsv(metaData, fileName, startFrame, lengthFrames)) {
+            qCritical() << "Failed to write output file:" << fileName;
+            return 1;
+        }
+    }
+    if (parser.isSet(options.writeTimecodeMovOption)) {
+        const QString &fileName = parser.value(options.writeTimecodeMovOption);
+        if (!writeTimecodeMov(metaData, fileName, startFrame, lengthFrames)) {
+            qCritical() << "Failed to write output file:" << fileName;
+            return 1;
+        }
+    }
+    if (parser.isSet(options.writeTimecodeSrtOption)) {
+        const QString &fileName = parser.value(options.writeTimecodeSrtOption);
+        if (!writeTimecodeSrt(metaData, fileName, startFrame, lengthFrames)) {
             qCritical() << "Failed to write output file:" << fileName;
             return 1;
         }

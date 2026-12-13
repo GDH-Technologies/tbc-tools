@@ -71,6 +71,9 @@
 #include <QSpinBox>
 #include <QDialogButtonBox>
 #include <QtConcurrent/QtConcurrent>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <optional>
 #include <utility>
 #if defined(Q_OS_UNIX)
@@ -1747,6 +1750,22 @@ MainWindow::MainWindow(QString inputFilenameParam, bool metadataOnlyParam, QWidg
     resizeTimer->setSingleShot(true);
     resizeTimer->setInterval(100); // 100ms delay for resize calculations
     connect(resizeTimer, &QTimer::timeout, this, &MainWindow::resizeFrameToWindow);
+#if defined(__GLIBC__)
+    // Loading, decoding and playback free large blocks that glibc keeps
+    // mapped (55 MB after opening an NTSC Y/C capture). Hand them back to the
+    // OS once the viewer has been quiet for a few seconds. Single-shot and
+    // restarted per rendered frame, so an idle window makes no wake-ups.
+    idleTrimTimer = new QTimer(this);
+    idleTrimTimer->setSingleShot(true);
+    idleTrimTimer->setInterval(3000);
+    connect(idleTrimTimer, &QTimer::timeout, this, [this]() {
+        if (playbackRunning || asyncFrameRenderInProgress) {
+            idleTrimTimer->start();
+            return;
+        }
+        malloc_trim(0);
+    });
+#endif
     rgbScopeRefreshTimer = new QTimer(this);
     rgbScopeRefreshTimer->setSingleShot(true);
     connect(rgbScopeRefreshTimer, &QTimer::timeout, this, [this]() {
@@ -2530,11 +2549,6 @@ void MainWindow::processPendingSourceOpenRequest()
     });
 }
 
-TbcSource& MainWindow::getTbcSource()
-{
-	return this->tbcSource;
-}
-
 void MainWindow::resetGui()
 {
     setPlaybackRunning(false);
@@ -2638,6 +2652,9 @@ void MainWindow::updateGuiLoaded()
 void MainWindow::updateGuiUnloaded()
 {
     setPlaybackRunning(false);
+    if (idleTrimTimer) {
+        idleTrimTimer->start();
+    }
     vectorscopeSelectionDragging = false;
     exportBoundaryDragHandle = ExportBoundaryHandle::None;
     exportBoundarySelectedHandle = ExportBoundaryHandle::None;
@@ -3180,6 +3197,9 @@ void MainWindow::applyEfmHandlerAutoloads(const QString &directoryPath)
 // Redraw the viewer (for example, when scaleFactor has been changed)
 void MainWindow::updateImageViewer()
 {
+    if (idleTrimTimer) {
+        idleTrimTimer->start();
+    }
     const bool useAsyncRender = shouldRenderFrameAsync();
     if (asyncFrameRenderInProgress && !useAsyncRender) {
         cancelInFlightAsyncFrameRender();
@@ -5738,6 +5758,11 @@ void MainWindow::maybePerformWeeklyUpdateCheck()
         return;
     }
     if (!configuration.getUpdateCheckEnabled()) {
+        return;
+    }
+    // Headless/automated runs (the --e2e-* drivers set this) must not hit the
+    // network or pop an update dialog mid-export.
+    if (qEnvironmentVariableIsSet("TBC_ANALYSE_NO_UPDATE_CHECK")) {
         return;
     }
 

@@ -83,8 +83,12 @@ class ProgramState:
                 return ExportMode.LUMA
 
             case _ as tbc_types if TBCType.CHROMA in tbc_types:
+                # MONO on a Y/C source means "luma only": process the Y TBC
+                # and leave the C TBC alone (MONO cannot decode a chroma pass).
                 return (
-                    ExportMode.LUMA if self.opts.luma_only else ExportMode.CHROMA_MERGE
+                    ExportMode.LUMA
+                    if self.opts.luma_only or self.opts.chroma_decoder is ChromaDecoder.MONO
+                    else ExportMode.CHROMA_MERGE
                 )
 
             case TBCType.COMBINED:
@@ -169,6 +173,102 @@ class ProgramState:
         return video_system.active_lines["default"]
 
     @cached_property
+    def d1_raster(self) -> tuple[int, int, int, int, int, int] | None:
+        """Return the D1 raster for --standard/--d1, or None when it is off.
+
+        The result is (first sample, end sample, first frame line, end frame
+        line, first picture line, end picture line) in TBC terms, ends
+        exclusive. The frame lines are the D1 output; the picture lines are
+        the part of it that tbc-chroma-decoder decodes. It outputs the rest
+        as black lines (--pad_top/--pad_bottom).
+
+        Across, the raster is the active area as selected (the TBC JSON's
+        activeVideoStart/activeVideoEnd, where tbc-analyse saves a reframe),
+        resized to 720, so nothing is added at the sides. The active area is
+        narrower than the 53.33 us Rec.601 puts in 720 pixels (about 52 us in
+        625-line systems), so the picture is that much wider than D1's
+        geometry (about 2.6 % in PAL). Without an active area in the JSON the
+        Rec.601 stretch of the line is used: 132 sample periods after the
+        sync edge in 625-line systems and 122 in 525-line ones, the sync edge
+        being at TBC sample 0 (625) or 2 (525) as measured on ld-decode and
+        vhs-decode captures.
+
+        Vertically D1 is lines 23-310 and 336-623 (576 lines, the TBC default)
+        or lines 21-263 and 283-525 (486 lines). The 525-line TBC default
+        stops one line short of that, so it starts one frame line earlier
+        here; that line belongs to the second field, which makes the frame
+        bottom field first as D1 525 is.
+
+        A reframed active range (--ffrl/--lfrl, or the TBC JSON's own when it
+        is not the system default, as tbc-analyse saves it) is the picture.
+        Its lines keep their place in the raster and the lines it leaves out
+        are black, so the output is still D1 and nothing is resampled
+        vertically. A range that starts above the raster moves the raster up
+        to start with it (the field order follows); lines past the end of the
+        raster cannot be held and are left out.
+        """
+        if (
+            not self.opts.standard
+            or self.opts.vbi
+            or self.opts.full_vertical
+            or self.opts.letterbox
+            or self.opts.full_frame
+            or self.opts.luma_4fsc
+            or self.profile.include_vbi
+            # D10 has its own fixed raster (720x608 / 720x512, see the
+            # resize_*_d10 filter profiles).
+            or self.profile.video_profile.output_format == "mxf_d10"
+        ):
+            return None
+
+        is_525 = self.video_system in (VideoSystem.NTSC, VideoSystem.PAL_M)
+        video_system = self.video_system_data
+        sample_rate = self.tbc_json.sample_rate or float(
+            video_system.size["4fsc"].width
+            * (525 if is_525 else 625)
+            * video_system.fps_fraction
+        )
+        # Across: the selected active area. Without one, the Rec.601 stretch of
+        # the line (from 122/132 sample periods after the sync edge, which sits
+        # at TBC sample 2 in 525-line systems and 0 in 625-line ones).
+        first_sample, end_sample = self.tbc_json.active_video_start, self.tbc_json.active_video_end
+        if first_sample is None or end_sample is None or end_sample <= first_sample:
+            samples_per_pixel = sample_rate / 13_500_000
+            first_sample = round((2 if is_525 else 0) + (122 if is_525 else 132) * samples_per_pixel)
+            end_sample = first_sample + round(720 * samples_per_pixel)
+        raster_first, raster_end = (39, 525) if is_525 else (44, 620)
+        height = raster_end - raster_first
+
+        # The reframed range, where there is one. The system default range is
+        # not a reframe: it is one line short of the 525-line raster.
+        default_lines = video_system.active_lines["default"]
+        first = self.opts.first_active_frame_line or self.tbc_json.first_active_frame_line
+        end = self.opts.last_active_frame_line or self.tbc_json.last_active_frame_line
+        first = raster_first if first in (None, default_lines.first_frame) else max(first, 1 if is_525 else 2)
+        end = raster_end if end in (None, default_lines.last_frame) else min(end, raster_end)
+        if first >= end:
+            first, end = raster_first, raster_end
+
+        frame_first = min(first, raster_first)
+        if end > frame_first + height:
+            logging.getLogger("console").warning(
+                "D1 holds %d lines: frame lines %d-%d of the active range are left out.",
+                height,
+                frame_first + height,
+                end - 1,
+            )
+            end = frame_first + height
+
+        return (
+            first_sample,
+            end_sample,
+            frame_first,
+            frame_first + height,
+            first,
+            end,
+        )
+
+    @cached_property
     def _effective_active_frame_lines(self) -> tuple[int, int]:
         """Return the (first, last) active frame lines the chroma decoder will use.
 
@@ -177,6 +277,9 @@ class ProgramState:
         TBC JSON, then the video-system default preset.
         """
         default_preset = self.video_system_data.active_lines["default"]
+
+        if self.d1_raster is not None:
+            return self.d1_raster[2], self.d1_raster[3]
 
         if self.opts.contains_active_line_opts():
             first = self.opts.first_active_frame_line
@@ -198,6 +301,8 @@ class ProgramState:
     @cached_property
     def _effective_output_padding(self) -> int:
         """Return the padding amount the chroma decoder will use."""
+        if self.d1_raster is not None:
+            return 1
         if self.opts.output_padding is not None:
             return self.opts.output_padding
         if (padding := self.decoder_line_preset.padding) is not None:
@@ -222,6 +327,26 @@ class ProgramState:
         )
         is_tff = compute_is_tff(first, top_pad_lines)
         return FieldOrder.TFF if is_tff else FieldOrder.BFF
+
+    @cached_property
+    def output_line_map(self) -> tuple[int, int]:
+        """Return the output's (field 1, field 2) first broadcast line numbers.
+
+        The MXF VideoLineMap of the exported frame: TBC frame line n is field
+        line n // 2 of field n % 2 (broadcast line = field line + 1), and the
+        output starts top_pad_lines above the first active frame line (0 when
+        the whole frame is exported). Field 2 lines are numbered 313 (625-line)
+        or 263 (525-line) after field 1, matching FFmpeg's MXF tables (PAL
+        active area -> 23/336).
+        """
+        trim_to_active = not (self.opts.full_frame or self.opts.luma_4fsc)
+        first, last = self._effective_active_frame_lines
+        top_pad_lines = compute_top_pad_lines(
+            first, last, self._effective_output_padding, trim_to_active
+        )
+        first_out = max(0, first - top_pad_lines) if trim_to_active else 0
+        field2_offset = 263 if self.video_system in (VideoSystem.NTSC, VideoSystem.PAL_M) else 313
+        return (first_out + 1) // 2 + 1, first_out // 2 + 1 + field2_offset
 
     @cached_property
     def dry_run(self) -> bool:

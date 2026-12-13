@@ -232,7 +232,6 @@ private:
     ExportAdvancedOptions advancedOptions;
     QString temporaryInputJsonPath;
     QString temporaryExportConfigPath;
-    QStringList temporaryAudioTrackPaths;
 
     // Audio monitor: ffmpeg decodes and mixes the ticked tracks into ffplay
     QProcess *audioMonitorDecoder = nullptr;

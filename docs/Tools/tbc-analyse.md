@@ -212,11 +212,33 @@ The Export tab exposes two metadata controls that map directly to supported `tbc
 * `Include FFmpeg metadata + CC` (enabled by default)
   * Adds `--export-metadata`.
   * Generates FFmpeg-compatible metadata and closed captions (SCC) via `tbc-export-metadata` and feeds those into the muxing step when supported by the chosen container/profile.
+  * When the capture has VITC, the timecode of every exported frame goes into the file, breaks included: a timecode track in MOV, and a subtitle track named `Timecode` (one cue per frame, off unless selected) in MKV. See [tbc-export-metadata](tbc-export-metadata.md#timecode-track-files-for-muxing).
 * `Disable decode JSON attachment`
   * Adds `--no-attach-json`.
   * Only disables embedding the decode `.tbc.json` as an attachment in containers that support attachments (for example MKV).
 
 These controls are independent. Disabling decode JSON attachment does not disable FFmpeg metadata/CC export, and disabling FFmpeg metadata/CC export does not disable normal video/audio export.
+
+### Export tab output size
+
+With `Active Area` framing the output size list offers:
+
+* `D1 720x576` (625-line) / `D1 720x486` (525-line): the D1 raster, exported with `--d1`.
+  * Across: the active area as selected (the export boundary's sides), resampled to 720. Nothing is added at the sides. The active area is about 52 µs of the line where D1's 720 pixels are 53.33 µs, so a PAL picture comes out about 2.6 % wider than strict Rec.601 geometry.
+  * Down: all 576 or 486 lines. Nothing is resampled vertically. 525-line output is bottom field first, as D1 is.
+* `SD 720x480` (525-line): the D1 raster with four lines cropped from the top and two from the bottom.
+* `Native`: the decoder's own active area, unscaled.
+* `BT.601 702` and `Square 768`: the decoder's active area scaled to that width.
+
+If the active lines have been adjusted (reframed), the D1 and SD choices keep your top and bottom framing: the framed lines stay where they are in the raster:
+
+* Lines left out by the reframe are black.
+* A reframe that starts above the D1 raster moves the raster up to start with it; the field order follows the first line.
+* The picture is never resampled vertically. D1 holds 576 or 486 lines: a taller reframe loses its bottom lines, and the export log says which.
+
+### Ignore lossy codec warnings
+
+Starting an export with ProRes 422, 422 LT or 422 Proxy asks for confirmation because those profiles are lossy. `Advanced options...` → `Ignore lossy codec warnings` turns the question off. The warning is still written to the Export log. The setting is saved with the other advanced options.
 
 ### Export decoder defaults and mono behavior
 

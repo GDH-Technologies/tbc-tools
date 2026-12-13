@@ -152,6 +152,26 @@ class WrapperTBCChromaDecoder(Wrapper):
         if opts.full_frame:
             return FlatList("--full-frame")
 
+        if (raster := self._state.d1_raster) is not None:
+            # the picture lines, and black lines for the rest of the raster
+            top, bottom = raster[4] - raster[2], raster[3] - raster[5]
+            return FlatList(
+                (
+                    "--active_video_start",
+                    raster[0],
+                    "--active_video_end",
+                    raster[1],
+                    opts.convert_opt("first_active_field_line", "--ffll"),
+                    opts.convert_opt("last_active_field_line", "--lfll"),
+                    "--ffrl",
+                    raster[4],
+                    "--lfrl",
+                    raster[5],
+                    ("--pad_top", top) if top else None,
+                    ("--pad_bottom", bottom) if bottom else None,
+                )
+            )
+
         # return user values if set
         if self._state.opts.contains_active_line_opts():
             return FlatList(
@@ -180,11 +200,36 @@ class WrapperTBCChromaDecoder(Wrapper):
                 )
             )
 
+        # The TBC JSON's own active range (e.g. set in tbc-analyse). The
+        # decoder does not apply it on its own (unset --ffrl/--lfrl reset to
+        # the system defaults), yet ProgramState.source_field_order resolves
+        # the field order from it, so pass it through: otherwise the frames
+        # come out on the default range while being flagged for the JSON's
+        # (an odd firstActiveFrameLine flips TFF/BFF). tbc-analyse passes
+        # the same values for non-default framing.
+        tbc_json = self._state.tbc_json
+        if (
+            tbc_json.first_active_frame_line is not None
+            and tbc_json.last_active_frame_line is not None
+        ):
+            return FlatList(
+                (
+                    "--ffrl",
+                    tbc_json.first_active_frame_line,
+                    "--lfrl",
+                    tbc_json.last_active_frame_line,
+                )
+            )
+
         return None
 
     def _get_padding_opt(self) -> FlatList | None:
         """Return padding opt."""
         opts = self._state.opts
+
+        if self._state.d1_raster is not None:
+            # the D1 raster is decoded exactly; nothing is added around it
+            return FlatList(("--pad", 1))
 
         if opts.output_padding is not None:
             return FlatList(self._state.opts.convert_opt("output_padding", "--pad"))

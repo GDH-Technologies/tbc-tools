@@ -71,7 +71,11 @@ void OutputWriter::updateConfiguration(TbcMetaData::VideoParameters &_videoParam
         activeWidth = videoParameters.fieldWidth;
         activeHeight = (videoParameters.fieldHeight * 2) - 1;
     }
-    outputHeight = activeHeight;
+    if (config.trimToActiveRegion) {
+        topPadLines = config.padTopLines;
+        bottomPadLines = config.padBottomLines;
+    }
+    outputHeight = topPadLines + activeHeight + bottomPadLines;
 
     if (config.trimToActiveRegion && config.paddingAmount > 1) {
         // Some video codecs require the width and height of a video to be divisible by
@@ -334,7 +338,6 @@ void OutputWriter::convertLine(qint32 lineNumber, const ComponentFrame &componen
             // Convert Y'UV to full-range R'G'B' [Poynton eq 28.6 p337]
             quint16 *out = outputFrame.data() + (activeWidth * outputLine * 3);
             const double leveledYScale = 65535.0 / yRange;
-            const double yScale = 65535.0 / yRange;
             const double uvScale = 65535.0 / uvRange;
 
             for (qint32 x = 0; x < activeWidth; x++) {
@@ -364,7 +367,6 @@ void OutputWriter::convertLine(qint32 lineNumber, const ComponentFrame &componen
             quint16 *outCR = outCB + (activeWidth * outputHeight);
             const double leveledYScale = Y_SCALE / yRange;
             const double fullSignalYScale = Y_SCALE / 65535.0;
-            const double yScale = Y_SCALE / yRange;
             const double cbScale = (C_SCALE / (ONE_MINUS_Kb * kB)) / uvRange;
             const double crScale = (C_SCALE / (ONE_MINUS_Kr * kR)) / uvRange;
 
@@ -386,7 +388,6 @@ void OutputWriter::convertLine(qint32 lineNumber, const ComponentFrame &componen
             quint16 *out = outputFrame.data() + (activeWidth * outputLine);
             const double leveledYScale = Y_SCALE / yRange;
             const double fullSignalYScale = Y_SCALE / 65535.0;
-            const double yScale = Y_SCALE / yRange;
 
             for (qint32 x = 0; x < activeWidth; x++) {
                 const bool leveledRange = useLeveledRangeAtX(x);

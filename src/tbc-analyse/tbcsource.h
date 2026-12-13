@@ -143,7 +143,6 @@ public:
     void setStretchField(bool _stretch);
 
     ViewMode getViewMode() const;
-    bool getFrameViewEnabled() const;
     bool getFieldViewEnabled() const;
     bool getSplitViewEnabled() const;
     bool getRgbScopeViewEnabled() const;
@@ -183,7 +182,6 @@ public:
     QVector<double> getWhiteSnrGraphData();
     QVector<double> getDropOutGraphData();
     QVector<double> getVisibleDropOutGraphData();
-    qint32 getGraphDataSize();
 
     bool getIsDropoutPresent() const;
 
@@ -221,7 +219,6 @@ public:
     const PalColour::Configuration &getPalConfiguration() const;
     const Comb::Configuration &getNtscConfiguration() const;
     const MonoDecoder::MonoConfiguration &getMonoConfiguration() const;
-    const OutputWriter::Configuration &getOutputConfiguration() const;
     static QString chromaDecoderName(VideoSystem system, const PalColour::Configuration &palConfig,
                                      const Comb::Configuration &ntscConfig);
     QString getChromaDecoderName() const;

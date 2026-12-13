@@ -316,7 +316,11 @@
             # tbc-video-export normalizes anamorphic MKV display dimensions with
             # mkvmerge and, without one, silently leaves the file as FFmpeg wrote
             # it. It looks on PATH first, then here: libexec, not bin/, so
-            # installing the package never shadows a host mkvmerge. postFixup,
+            # installing the package never shadows a host mkvmerge. mkvpropedit
+            # goes beside it: the remux drops FFmpeg's field order, which
+            # mkvpropedit restores, and tbc-video-export looks for it in
+            # mkvmerge's directory first; without it, every interlaced export
+            # skips the normalization to keep its field order. postFixup,
             # not postInstall: wrapQtAppsHook wraps everything in libexec at the
             # start of fixupPhase, and mkvmerge must not get tbc-tools' Qt
             # environment.
@@ -346,10 +350,14 @@
                 ln -s ${pkgs.ffmpeg.bin}/bin/$tool $out/libexec/tbc-video-export/$tool
               done
             '' + (if isLinux then ''
-              makeBinaryWrapper ${p.mkvtoolnix-cli}/bin/mkvmerge \
-                $out/libexec/tbc-video-export/mkvmerge --set LC_ALL C.UTF-8
+              for tool in mkvmerge mkvpropedit; do
+                makeBinaryWrapper ${p.mkvtoolnix-cli}/bin/$tool \
+                  $out/libexec/tbc-video-export/$tool --set LC_ALL C.UTF-8
+              done
             '' else ''
-              ln -s ${p.mkvtoolnix-cli}/bin/mkvmerge $out/libexec/tbc-video-export/mkvmerge
+              for tool in mkvmerge mkvpropedit; do
+                ln -s ${p.mkvtoolnix-cli}/bin/$tool $out/libexec/tbc-video-export/$tool
+              done
             '');
 
             cmakeBuildType = "Release";
