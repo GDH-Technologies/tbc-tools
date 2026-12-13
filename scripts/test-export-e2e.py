@@ -213,7 +213,37 @@ def bar_problems(env, path: Path, layout: str):
 # a failure is reported as XFAIL (not failing the suite), a pass as XPASS so
 # the entry gets removed. Never park a new failure here without a diagnosis.
 KNOWN_ISSUES = {
+    # FFmpeg 9 has no v410 encoder (removed with FF_API_V408_CODECID,
+    # 0438966d84), so the v410 profile cannot export on any platform.
+    **dict.fromkeys(
+        ("profile-v410-pal_cvbs", "profile-v410-ntsc_cvbs"),
+        "FFmpeg 9 has no v410 encoder",
+    ),
+    # GDH fork: the .tbc.db schema allows only NTSC/PAL/PAL_M, so a SECAM or
+    # ME-SECAM capture's database says PAL with chroma_decoder secam. The fork's
+    # tbc-analyse opens the .tbc.db beside a .tbc.json first, so these export
+    # as PAL with no chroma decoder and the bars decode wrong. They pass when
+    # the JSON is read (no .tbc.db).
+    **dict.fromkeys(
+        (
+            "system-secam_yc-ffv1", "system-secam_yc-web-h264",
+            "system-mesecam_yc-ffv1", "system-mesecam_yc-web-h264",
+            "gui-secam-bars-cvbs", "gui-secam-bars-prores", "gui-secam-bars-dropout-heavy",
+            "gui-secam-bars-8bit", "gui-mesecam-bars-dropout-heavy",
+        ),
+        "SECAM/ME-SECAM opened from a .tbc.db read as PAL (the schema cannot store SECAM)",
+    ),
 }
+if sys.platform == "darwin":
+    # The av1 profile passes -rc 1, which libsvtav1 does not have. Linux
+    # FFmpeg builds accept it because another encoder (NVENC/VAAPI) declares
+    # rc and leave it unused; the macOS build has none, so FFmpeg stops with
+    # "Unrecognized option 'rc'".
+    KNOWN_ISSUES.update(dict.fromkeys(
+        ("profile-av1-pal_cvbs", "profile-av1-ntsc_cvbs",
+         "profile-av1_web-pal_cvbs", "profile-av1_web-ntsc_cvbs"),
+        "the av1 profile passes -rc, which libsvtav1 lacks and macOS FFmpeg rejects",
+    ))
 SUB_PROFILE_COMBOS = ("proresVariantComboBox", "avcRangeComboBox", "hevcRangeComboBox", "webCodecComboBox")
 
 
