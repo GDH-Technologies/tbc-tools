@@ -7,6 +7,7 @@ allowed-tools:
   - Bash(git log *)
   - Bash(git diff *)
   - Bash(git merge *)
+  - Bash(git branch -m *)
   - Bash(git status *)
   - Bash(git show *)
   - Bash(git ls-remote *)
@@ -30,7 +31,7 @@ Load it and follow it. This file is the repo profile it asks for.
 | Remotes | `origin` = GDH-Technologies/tbc-tools (the fork). `harrypm` = harrypm/tbc-tools (the upstream). The remote named `upstream` is simoninns/ld-decode-tools: it is NOT the sync source, sits outside the trust boundary, and is hard-blocked. Never fetch from it or merge it |
 | Base | `origin/main` |
 | Default target | harrypm's newest plain `vX.Y.Z` tag (`git ls-remote --tags harrypm`). Use `harrypm/main` when asked. If `harrypm/main` is past the tag, ask which |
-| Worktree | `EnterWorktree` name `chore/merge-upstream-YYYY-MM-DD`: the `worktrees@gdh` plugin bases it on `origin/main` under `.claude/worktrees/chore+merge-upstream-YYYY-MM-DD`. A hand-run `git worktree add` is denied by the managed policy. Then run `git submodule update --init --recursive` inside it. Check `git status --short --branch` and `git merge-base --is-ancestor origin/main HEAD` |
+| Worktree | `EnterWorktree` name `merge-upstream-YYYY-MM-DD`: Claude Code's native worktree, under `.claude/worktrees/merge-upstream-YYYY-MM-DD` on branch `worktree-merge-upstream-YYYY-MM-DD`, based on `origin/main`. Rename the branch first: `git branch -m chore/merge-upstream-YYYY-MM-DD`. Then run `git submodule update --init --recursive` inside it. Check `git status --short --branch` and `git merge-base --is-ancestor origin/main HEAD` |
 | Upstream-owned | `development-logs/*`, `prompt_readme*`, `src/tbc-video-export/*`, `AGENTS.md`. Kept byte-identical to upstream (take upstream's side verbatim, CRLF included): `.github/workflows/{build_linux_tools,build_macos_tools,build_windows_tools,release,tests,publish_cuda_plugin}.yml`, `ci/check_ci_contracts.py`, `ci/tests/*`, `ci/run_local_ci_parity.sh`, `ci/verify_linux_bundle.sh` (since 2026-11-17) |
 | Fork-only | `.claude/*`, `.gdh-version`, `scripts/gdh_version.py`, `ci/gdh/*`, `.github/workflows/self-hosted-*.yml`, `.github/workflows/gdh-release.yml`, `.github/actionlint.yaml`, `src/tbc-segments/*`. A conflict in one of these paths is a leak. (`src/tbc-export-metadata/` is shared: it exists upstream, and the fork only adds files to it) |
 | Agent files | `.claude/` is hidden by `.git/info/exclude`, except this profile, which is tracked (#84). `.claude/CLAUDE.md` stays untracked in the main checkout and never goes into a PR. Mirror new upstream constraints into the main checkout's `.claude/CLAUDE.md`, and list them in the PR body |
