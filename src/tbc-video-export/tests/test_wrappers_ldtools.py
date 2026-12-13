@@ -919,12 +919,12 @@ class TestWrappersExportMetadata:
 
     def _command(self, program_state, opts):
         from tbc_video_export.process.wrapper.wrapper_config import WrapperConfig
-        from tbc_video_export.process.wrapper.wrapper_ld_export_metadata import (
-            WrapperLDExportMetadata,
+        from tbc_video_export.process.wrapper.wrapper_tbc_export_metadata import (
+            WrapperTBCExportMetadata,
         )
 
         state = program_state(opts, f"{get_path('pal_svideo')}.tbc")
-        wrapper = WrapperLDExportMetadata(
+        wrapper = WrapperTBCExportMetadata(
             state,
             WrapperConfig[None, None](state.current_export_mode, TBCType.LUMA, None, None),
         )
