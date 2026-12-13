@@ -101,6 +101,7 @@ Result run(const QString &program,
 
     if (!process.waitForStarted(-1)) {
         result.status = Result::FailedToStart;
+        result.errorString = process.errorString();
         if (!options.onLine) {
             result.standardError = process.readAllStandardError();
         }

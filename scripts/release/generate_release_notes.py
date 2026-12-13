@@ -13,12 +13,19 @@
 # --api-notes-file so the "New Contributors" section can be preserved (that
 # part is genuinely useful and not reproducible from git alone).
 #
+# Above the changelog the notes carry a downloads box (a column per platform,
+# a link per package found in --assets-dir, to where the release serves it) and the
+# release's highlights, when docs/releases/<tag>/highlights.md exists: a
+# hand-written summary with pictures, see docs/releases/README.md.
+#
 # Usage:
 #   scripts/release/generate_release_notes.py \
 #       --repo harrypm/tbc-tools \
 #       --tag v3.2.4 \
 #       --previous-tag v3.2.3 \
 #       --api-notes-file /tmp/api-notes.md \
+#       --assets-dir artifacts/release \
+#       --highlights-dir docs/releases \
 #       --output /tmp/release-notes.md
 #
 # Exit codes: 0 on success, non-zero on error.
@@ -301,12 +308,103 @@ def render_full_changelog_link(repo: str, previous_tag: Optional[str], release_t
     return f"**Full Changelog**: https://github.com/{repo}/commits/{release_tag}"
 
 
+# The downloads table: one row per platform, one column per architecture.
+# The minimum system each row names was read from the v3.3.3 packages:
+# - macOS: every binary in both DMGs is built for macOS 14 or later.
+# - Linux x86_64: the AppImage brings its own glibc, except the
+#   tbc-video-export launcher, whose bundled Python needs glibc 2.28.
+# - Linux arm64: that launcher's Python 3.12 and OpenSSL 3 come from
+#   Ubuntu 24.04 and need glibc 2.38.
+# - Windows: Qt 6 runs on Windows 10 and 11.
+DOWNLOAD_PLATFORMS: list[tuple[str, str]] = [
+    ("Windows", "Windows 10/11"),
+    ("macOS", "macOS 14+"),
+    ("Linux", "Linux (Ubuntu 20.04+, arm64: 24.04+)"),
+]
+DOWNLOAD_ARCHITECTURES: list[str] = [
+    "x86_64 (Intel / AMD)",
+    "arm64 (Apple Silicon / aarch64)",
+    "Universal (Intel + Apple Silicon)",
+]
+# Package file name ending -> (platform, architecture column)
+DOWNLOADS: dict[str, tuple[str, int]] = {
+    "windows_x86_64.zip": ("Windows", 0),
+    "windows_arm64.zip": ("Windows", 1),
+    "macos_x86_64.dmg": ("macOS", 0),
+    "macos_arm64.dmg": ("macOS", 1),
+    "macos_universal.dmg": ("macOS", 2),
+    "linux_x86_64.tar.xz": ("Linux", 0),
+    "linux_arm64.tar.xz": ("Linux", 1),
+}
+
+
+def render_downloads(repo: str, release_tag: str, assets_dir: Optional[str]) -> Optional[str]:
+    """The downloads table: a row per platform, a column per architecture.
+
+    Each cell links the package by its file name; "-" marks a build the
+    release does not have, so there are no dead links. A column no platform
+    fills is left out.
+    """
+    if not assets_dir or not os.path.isdir(assets_dir):
+        return None
+    names = sorted(os.listdir(assets_dir))
+
+    def link(name: str) -> str:
+        return f"[{name}](https://github.com/{repo}/releases/download/{release_tag}/{name})"
+
+    cells: dict[str, list[str]] = {
+        platform: ["-"] * len(DOWNLOAD_ARCHITECTURES) for platform, _ in DOWNLOAD_PLATFORMS
+    }
+    for ending, (platform, column) in DOWNLOADS.items():
+        name = f"tbc-tools_{release_tag}_{ending}"
+        if name in names:
+            names.remove(name)
+            cells[platform][column] = link(name)
+    rows = [(label, cells[platform]) for platform, label in DOWNLOAD_PLATFORMS if set(cells[platform]) != {"-"}]
+    lines = ["## Downloads", ""]
+    if rows:
+        used = [c for c in range(len(DOWNLOAD_ARCHITECTURES)) if any(row[c] != "-" for _, row in rows)]
+        lines += [
+            "| Platform | " + " | ".join(DOWNLOAD_ARCHITECTURES[c] for c in used) + " |",
+            "|---|" + "---|" * len(used),
+        ]
+        lines += [f"| {label} | " + " | ".join(row[c] for c in used) + " |" for label, row in rows]
+    # anything the table does not know by name is still a download
+    if names:
+        lines += [""] + [f"* {link(name)}" for name in names]
+    if len(lines) == 2:
+        return None
+    return "\n".join(lines)
+
+
+def render_highlights(repo: str, release_tag: str, highlights_dir: Optional[str]) -> Optional[str]:
+    """The release's hand-written highlights, with its pictures made to load.
+
+    Read from <highlights_dir>/<tag>/highlights.md. A release body cannot
+    reach files in the repository by relative path, so relative links and
+    pictures are pointed at the same files in the tagged tree.
+    """
+    if not highlights_dir:
+        return None
+    folder = f"{highlights_dir.strip('/')}/{release_tag}"
+    path = os.path.join(folder, "highlights.md")
+    if not os.path.isfile(path):
+        return None
+    with open(path, "r", encoding="utf-8") as handle:
+        text = handle.read().strip()
+    base = f"https://raw.githubusercontent.com/{repo}/{release_tag}/{folder}/"
+    text = re.sub(r"\]\((?![a-z]+:|#|/)([^)\s]+)\)", lambda m: f"]({base}{m.group(1)})", text)
+    return text or None
+
+
 def build_notes(
     repo: str,
     release_tag: str,
     previous_tag: Optional[str],
     api_notes: str,
     cwd: Optional[str] = None,
+    assets_dir: Optional[str] = None,
+    highlights_dir: Optional[str] = None,
 ) -> str:
     commits, truncated = collect_commits(release_tag, previous_tag, cwd=cwd)
     by_component: dict[str, list[Commit]] = {}
@@ -321,7 +419,14 @@ def build_notes(
         truncated=truncated,
     )
 
-    parts: list[str] = [render_changelog(changelog).rstrip()]
+    parts: list[str] = []
+    for section in (
+        render_downloads(repo, release_tag, assets_dir),
+        render_highlights(repo, release_tag, highlights_dir),
+    ):
+        if section:
+            parts += [section, ""]
+    parts.append(render_changelog(changelog).rstrip())
 
     new_contributors = extract_new_contributors(api_notes)
     if new_contributors:
@@ -351,6 +456,16 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Path to GitHub releases/generate-notes API output, used to extract New Contributors.",
     )
+    parser.add_argument(
+        "--assets-dir",
+        default=None,
+        help="Directory holding the release packages, for the downloads table.",
+    )
+    parser.add_argument(
+        "--highlights-dir",
+        default=None,
+        help="Repository-relative directory with <tag>/highlights.md (e.g. docs/releases).",
+    )
     parser.add_argument("--output", required=True, help="Path to write the generated notes markdown.")
     parser.add_argument(
         "--cwd",
@@ -375,6 +490,8 @@ def main() -> int:
             previous_tag=args.previous_tag,
             api_notes=api_notes,
             cwd=args.cwd,
+            assets_dir=args.assets_dir,
+            highlights_dir=args.highlights_dir,
         )
     except subprocess.CalledProcessError:
         return 1

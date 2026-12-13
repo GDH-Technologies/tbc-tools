@@ -15,7 +15,15 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from tbc_video_export.common.enums import ExportMode, FlagHelper, ProcessName, TBCType
+from tbc_video_export.common.enums import (
+    ExportMode,
+    FieldOrder,
+    FlagHelper,
+    ProcessName,
+    TBCType,
+)
+from tbc_video_export.common.mov_timecode import copy_timecode_flags
+from tbc_video_export.common.mxf_interlace import fix_mxf_interlace
 from tbc_video_export.common.utils import ansi, files, strings
 from tbc_video_export.process.process import Process
 from tbc_video_export.process.progress_handler import ProgressHandler
@@ -74,10 +82,13 @@ class ProcessHandler:
             await asyncio.wait(pending)
 
         if self._has_run:
-            # a failed export leaves a partial file; remuxing it only delays
-            # the failure
+            # a failed export leaves a partial file; remuxing or re-flagging it
+            # only delays the failure
             if not self._proc_error_event.is_set():
                 self._normalize_mkv_display_aspect()
+                self._normalize_mxf_interlace()
+
+            self._finish_mov_timecode_track()
 
             self._print_completion_message()
 
@@ -160,6 +171,25 @@ class ProcessHandler:
                 f"Normalizing MKV display dimensions to {dimensions} with mkvmerge"
             )
 
+        # mkvmerge does not carry FFmpeg's FlagInterlaced/FieldOrder over a
+        # remux, which would leave interlaced exports with no field order for
+        # players/NLEs. They are restored on the remux with mkvpropedit
+        # (Matroska FieldOrder codes; FlagInterlaced 1=interlaced,
+        # 2=progressive). Without mkvpropedit, keep FFmpeg's correctly
+        # flagged file rather than lose the field order.
+        field_order_codes = {"tt": 1, "bb": 6, "tb": 9, "bt": 14}
+        field_order = video_stream.get("field_order")
+        mkvpropedit = shutil.which("mkvpropedit", path=str(Path(mkvmerge).parent)) or shutil.which(
+            "mkvpropedit"
+        )
+        if field_order in (*field_order_codes, "progressive") and mkvpropedit is None:
+            self._report(
+                "mkvpropedit not found, skipping MKV display dimension "
+                "normalization to preserve the field order.",
+                error=True,
+            )
+            return
+
         # mkvmerge exit code 1 means warnings, 2 means error
         returncode, output_tail = self._run_mkvmerge(
             [
@@ -174,6 +204,21 @@ class ProcessHandler:
                 str(output_file),
             ]
         )
+
+        if returncode in (0, 1) and temp_file.is_file() and mkvpropedit:
+            if field_order in field_order_codes:
+                props = ["--set", "interlaced=1", "--set", f"field-order={field_order_codes[field_order]}"]
+            elif field_order == "progressive":
+                props = ["--set", "interlaced=2"]
+            else:
+                props = []
+            if props and subprocess.run(  # noqa: S603
+                [mkvpropedit, "--quiet", str(temp_file), "--edit", "track:v1", *props],
+                check=False,
+                capture_output=True,
+            ).returncode not in (0, 1):
+                returncode = 2
+                output_tail.append("mkvpropedit could not restore the field order")
 
         if returncode in (0, 1) and temp_file.is_file():
             temp_file.replace(output_file)
@@ -240,6 +285,70 @@ class ProcessHandler:
         console = logging.getLogger("console")
         (console.error if error else console.info)(message)
 
+    def _normalize_mxf_interlace(self) -> None:
+        """Re-flag interlaced MXF exports with the real field order.
+
+        FFmpeg's MXF muxer describes ProRes/JPEG 2000 essence as progressive
+        and gives other interlaced essence a bottom-first FieldDominance for
+        top-field-first video (see common/mxf_interlace.py). Deinterlaced
+        (web/proxy) and progressive exports are left as FFmpeg wrote them.
+        """
+        output_file = self._state.file_helper.output_video_file
+        if output_file.suffix.lower() != ".mxf" or not output_file.is_file():
+            return
+
+        field_order = self._state.opts.field_order
+        if field_order is FieldOrder.AUTO:
+            field_order = self._state.source_field_order
+        profile_name = self._state.profile.name.lower()
+        deinterlaced = profile_name == "web" or profile_name.endswith("_web")
+        if field_order not in (FieldOrder.TFF, FieldOrder.BFF) or deinterlaced:
+            return
+
+        try:
+            changes = fix_mxf_interlace(
+                output_file, field_order is FieldOrder.TFF, self._state.output_line_map
+            )
+        except (OSError, ValueError) as error:
+            self._state.export.append_message(
+                ansi.error_color(f"Unable to fix MXF interlace metadata: {error}")
+            )
+            return
+
+        if changes:
+            self._state.export.append_message(
+                ansi.success_color(
+                    f"MXF flagged interlaced {field_order.name}: " + "; ".join(changes) + "."
+                )
+            )
+
+    def _finish_mov_timecode_track(self) -> None:
+        """Restore the flags of a MOV export's timecode track.
+
+        FFmpeg copies the track tbc-export-metadata wrote but clears the flags
+        of its sample description, drop-frame among them (see
+        common/mov_timecode.py). The track file is only a carrier and is
+        removed once the export holds the track.
+        """
+        track_file = self._state.file_helper.timecode_track_file
+        if (
+            not self._state.opts.export_metadata
+            or track_file is None
+            or track_file.suffix != ".mov"
+            or not track_file.is_file()
+        ):
+            return
+
+        output_file = self._state.file_helper.output_video_file
+        try:
+            if output_file.is_file():
+                copy_timecode_flags(track_file, output_file)
+            track_file.unlink()
+        except OSError as error:
+            self._state.export.append_message(
+                ansi.error_color(f"Unable to finish the MOV timecode track: {error}")
+            )
+
     def _probe_video_stream(self, video_file: Path) -> dict[str, Any] | None:
         """Return the first video stream from ffprobe of video_file."""
         if (ffprobe := self._resolve_ffprobe()) is None:
@@ -253,7 +362,7 @@ class ProcessHandler:
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=index,width,height,sample_aspect_ratio",
+                "stream=index,width,height,sample_aspect_ratio,field_order",
                 "-of",
                 "json",
                 str(video_file),

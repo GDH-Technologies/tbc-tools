@@ -934,12 +934,6 @@ TbcSource::ViewMode TbcSource::getViewMode() const
     return viewMode;
 }
 
-// Method to determine if frame view is enabled
-bool TbcSource::getFrameViewEnabled() const
-{
-    return viewMode == ViewMode::FRAME_VIEW;
-}
-
 // Method to determine if field view is enabled
 bool TbcSource::getFieldViewEnabled() const
 {
@@ -1272,13 +1266,6 @@ QVector<double> TbcSource::getDropOutGraphData()
 QVector<double> TbcSource::getVisibleDropOutGraphData()
 {
     return visibleDropoutGraphData;
-}
-
-// Method to get the size of the graphing data
-qint32 TbcSource::getGraphDataSize()
-{
-    // All data vectors are the same size, just return the size on one
-    return dropoutGraphData.size();
 }
 
 // Method returns true if frame contains dropouts
@@ -1757,11 +1744,6 @@ const MonoDecoder::MonoConfiguration &TbcSource::getMonoConfiguration() const
     return monoConfiguration;
 }
 
-const OutputWriter::Configuration &TbcSource::getOutputConfiguration() const
-{
-    return outputConfiguration;
-}
-
 bool TbcSource::hasChapterMap() const
 {
     return !chapterMap.isEmpty();
@@ -1930,6 +1912,12 @@ void TbcSource::resetState()
     yuvRangeOverlayCacheFieldNumber = -1;
     cache = QImage();
     cacheValid = false;
+
+    // Frame buffers of the previous source
+    inputFields.clear();
+    chromaInputFields.clear();
+    componentFrames.clear();
+    metadataOnlyFrame = ComponentFrame();
 }
 
 // Mark any cached data for the current field/frame as invalid
@@ -2421,7 +2409,17 @@ void TbcSource::decodeFrame()
 void TbcSource::setPlaybackPrefetch(bool enabled)
 {
     playbackPrefetch = enabled;
-    if (!enabled) stopPrefetch();
+    if (!enabled) {
+        stopPrefetch();
+        return;
+    }
+
+    // Start decoding ahead now, and have the next frame ready before the
+    // caller starts the playback clock. Setting the worker decoders up and
+    // decoding a first frame cold both take longer than a frame lasts: left
+    // to the first tick, playback opened by skipping frames to catch up.
+    schedulePrefetch();
+    if (!prefetchJobs.empty()) prefetchJobs.front()->future.waitForFinished();
 }
 
 // Keep the worker threads decoding the frames after the loaded one
@@ -2957,7 +2955,6 @@ bool TbcSource::startBackgroundLoad(QString sourceFilename)
 
     // Get the video parameters from the metadata
     TbcMetaData::VideoParameters videoParameters = metaData.getVideoParameters();
-    metadataOnlyFrame.init(videoParameters);
 
     // Open the new source video
     tbcDebugStream() << "TbcSource::startBackgroundLoad(): Loading TBC file...";

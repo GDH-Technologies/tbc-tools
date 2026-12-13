@@ -243,6 +243,17 @@ int main(int argc, char *argv[])
                                        QCoreApplication::translate("main", "number"));
     parser.addOption(outputPaddingOption);
 
+    // Options to put black lines above and below the active lines (D1 framing)
+    QCommandLineOption padTopOption(QStringList() << "pad_top",
+                                    QCoreApplication::translate("main", "Black lines to output above the active lines (before any --pad padding)"),
+                                    QCoreApplication::translate("main", "number"));
+    parser.addOption(padTopOption);
+
+    QCommandLineOption padBottomOption(QStringList() << "pad_bottom",
+                                       QCoreApplication::translate("main", "Black lines to output below the active lines (before any --pad padding)"),
+                                       QCoreApplication::translate("main", "number"));
+    parser.addOption(padBottomOption);
+
     // Option to output full-frame 4fSC without trimming to active video
     QCommandLineOption fullFrameOption(QStringList() << "4fsc" << "full-frame",
                                        QCoreApplication::translate("main", "Output full-frame 4fSC dimensions without active-area trimming"));
@@ -283,6 +294,17 @@ int main(int argc, char *argv[])
                                            QCoreApplication::translate("main", "The last visible line of a frame. Range 1-525 for NTSC (default: 525), 1-620 for PAL (default: 620)"),
                                            QCoreApplication::translate("main", "number"));
     parser.addOption(lastFrameLineOption);
+
+    // Options to override the horizontal active region from the metadata
+    QCommandLineOption activeVideoStartOption(QStringList() << "active_video_start",
+                                              QCoreApplication::translate("main", "The first sample of a line to output (default: activeVideoStart from the metadata)"),
+                                              QCoreApplication::translate("main", "number"));
+    parser.addOption(activeVideoStartOption);
+
+    QCommandLineOption activeVideoEndOption(QStringList() << "active_video_end",
+                                            QCoreApplication::translate("main", "The sample after the last sample of a line to output (default: activeVideoEnd from the metadata)"),
+                                            QCoreApplication::translate("main", "number"));
+    parser.addOption(activeVideoEndOption);
 
     // -- NTSC decoder options --
 
@@ -804,7 +826,25 @@ int main(int argc, char *argv[])
     }
     
     metaData.processLineParameters(lineParameters);
-    
+
+    if (parser.isSet(activeVideoStartOption) || parser.isSet(activeVideoEndOption)) {
+        TbcMetaData::VideoParameters adjusted = metaData.getVideoParameters();
+        if (parser.isSet(activeVideoStartOption)) {
+            adjusted.activeVideoStart = parser.value(activeVideoStartOption).toInt();
+        }
+        if (parser.isSet(activeVideoEndOption)) {
+            adjusted.activeVideoEnd = parser.value(activeVideoEndOption).toInt();
+        }
+        if (adjusted.activeVideoStart < 0 || adjusted.activeVideoEnd > adjusted.fieldWidth
+            || adjusted.activeVideoStart >= adjusted.activeVideoEnd) {
+            qCritical().nospace() << "--active_video_start/--active_video_end must give a range inside the line (0 to "
+                                  << adjusted.fieldWidth << "); got " << adjusted.activeVideoStart << " to "
+                                  << adjusted.activeVideoEnd;
+            return -1;
+        }
+        metaData.setVideoParameters(adjusted);
+    }
+
     // Reverse field order if required
     if (parser.isSet(setReverseOption)) {
         qInfo() << "Expected field order is reversed to second field/first field";
@@ -986,6 +1026,13 @@ int main(int argc, char *argv[])
             qInfo() << "Invalid value" << outputConfig.paddingAmount << "specified for padding amount, defaulting to 8.";
             outputConfig.paddingAmount = 8;
         }
+    }
+
+    outputConfig.padTopLines = parser.value(padTopOption).toInt();
+    outputConfig.padBottomLines = parser.value(padBottomOption).toInt();
+    if (outputConfig.padTopLines < 0 || outputConfig.padBottomLines < 0) {
+        qCritical("--pad_top and --pad_bottom must not be negative");
+        return -1;
     }
 
     if (parser.isSet(fullFrameOption)) {

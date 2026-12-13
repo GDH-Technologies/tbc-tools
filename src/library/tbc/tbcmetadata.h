@@ -153,8 +153,6 @@ public:
         // Flags if our data has been initialized yet
         bool isValid = false;
 
-        void read(SqliteReader &reader, int captureId);
-        void write(SqliteWriter &writer, int captureId) const;
         void read(JsonReader &reader);
         void write(JsonWriter &writer) const;
 
@@ -202,7 +200,6 @@ public:
         bool whiteFlag = false;
 
         void read(SqliteReader &reader, int captureId, int fieldId, ClosedCaption &closedCaption);
-        void write(SqliteWriter &writer, int captureId, int fieldId) const;
         void read(JsonReader &reader, ClosedCaption &closedCaption);
         void write(JsonWriter &writer) const;
     };
@@ -244,8 +241,6 @@ public:
         // Flags if our data has been initialized yet
         bool isValid = false;
 
-        void read(SqliteReader &reader, int captureId);
-        void write(SqliteWriter &writer, int captureId) const;
         void read(JsonReader &reader);
         void write(JsonWriter &writer) const;
     };
@@ -307,7 +302,6 @@ public:
         bool isDuplicateField = false;
         bool hasIsDuplicateField = false;
 
-        void read(SqliteReader &reader, int captureId);
         void write(SqliteWriter &writer, int captureId) const;
         void read(JsonReader &reader);
         void write(JsonWriter &writer) const;

@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
+import unicodedata
 from collections import deque
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
@@ -17,6 +19,69 @@ if TYPE_CHECKING:
     from tbc_video_export.process.process import Process
     from tbc_video_export.process.process_state import ProcessState
     from tbc_video_export.program_state import ProgramState as ProgramState
+
+
+def _expand_line(line: str, columns: int) -> tuple[str, int, bool]:
+    """Expand tabs into overwriting spaces and measure the visible line."""
+    rows = 1
+    column = 0
+    parts: list[str] = []
+    # Keep ANSI styling intact without counting it as visible text.
+    for match in re.finditer(r"\x1b\[[0-?]*[ -/]*[@-~]|.", line):
+        char = match.group()
+        if char.startswith("\x1b["):
+            parts.append(char)
+            continue
+        if char == "\t":
+            # At the right margin there are no cells left to skip, and a real
+            # tab there would leave the cursor on the last character, where
+            # the erase that follows the line would remove it.
+            if column < columns:
+                target = min((column // 8 + 1) * 8, columns - 1)
+                parts.append(" " * (target - column))
+                column = target
+            continue
+        parts.append(char)
+        if unicodedata.category(char) in ("Mn", "Me", "Cf"):
+            continue
+        width = min(
+            2 if unicodedata.east_asian_width(char) in ("W", "F") else 1,
+            columns,
+        )
+        if column + width > columns:
+            rows += 1
+            column = 0
+        column += width
+    return "".join(parts), rows, column == columns
+
+
+def _render_progress_frame(
+    content: str, size: os.terminal_size, clear_screen: bool
+) -> str:
+    """Overwrite the previous frame, erasing only unused cells after writing."""
+    columns = max(1, size.columns)
+    parts = [ansi.move_to_home()]
+    if clear_screen:
+        parts.append(ansi.erase_screen())
+
+    occupied_rows = 0
+    lines = content.split("\n")
+    for index, line in enumerate(lines):
+        expanded, rows, full_width = _expand_line(line, columns)
+        occupied_rows += rows
+        parts.append(expanded)
+        if index < len(lines) - 1:
+            # At the right margin EL would erase the last printed character.
+            if not full_width:
+                parts.append(ansi.erase_line())
+            parts.append("\n")
+        elif not full_width:
+            # Clear stale characters on this line and any old lines below it.
+            parts.append(ansi.erase_from_cursor())
+        elif occupied_rows < size.lines:
+            parts.extend(("\n", ansi.erase_from_cursor()))
+
+    return "".join(parts)
 
 
 class ProgressHandler:
@@ -35,6 +100,7 @@ class ProgressHandler:
         self._procs = procs
         self._state_str = str(self._state)
         self._stop_event = stop_event
+        self._terminal_size: os.terminal_size | None = None
 
         # (time, frames done) over the last couple of minutes, for the estimate
         self._rate_samples: deque[tuple[float, int]] = deque()
@@ -55,7 +121,7 @@ class ProgressHandler:
 
         log.setup_logger("progress", terminator="")
 
-    async def print_progress_coroutine(self, interval: float = 0.1) -> None:
+    async def print_progress_coroutine(self, interval: float = 0.5) -> None:
         """Print current progress.
 
         This loops through the process handles at the set interval.
@@ -77,18 +143,24 @@ class ProgressHandler:
         is set.
         """
         # number of procs that are running
+        minimum_size = os.terminal_size(
+            (consts.MINIMUM_TERMINAL_WIDTH, consts.MINIMUM_TERMINAL_HEIGHT)
+        )
         try:
-            max_line_length = os.get_terminal_size().columns
+            terminal_size = os.get_terminal_size()
         except OSError:
             # stdout is not a terminal (piped/redirected); use the minimum
             # terminal width rather than crashing with ENOTTY.
-            max_line_length = consts.MINIMUM_TERMINAL_WIDTH
+            terminal_size = minimum_size
+        if terminal_size.columns < 1 or terminal_size.lines < 1:
+            # A pseudo-terminal nobody gave a size reports 0x0: tbc-analyse
+            # runs the export in one and reads the lines from it. Laid out
+            # for no width at all, the tabs between fields would vanish.
+            terminal_size = minimum_size
+        max_line_length = terminal_size.columns
         output_line = ""
 
         if not final_print:
-            # reset terminal
-            output_line += f"{ansi.move_to_home()}{ansi.erase_screen()}"
-
             # add header + state
             output_line += f"{strings.application_header()}\n\n{self._state_str}\n\n"
 
@@ -103,6 +175,12 @@ class ProgressHandler:
 
         if not final_print:
             output_line += f"\n{self._get_exit_help_line()}"
+            # A resize can reflow old text, so clear only on the first frame
+            # and when the terminal dimensions actually change.
+            output_line = _render_progress_frame(
+                output_line, terminal_size, terminal_size != self._terminal_size
+            )
+            self._terminal_size = terminal_size
 
         logging.getLogger("progress").info(output_line)
 

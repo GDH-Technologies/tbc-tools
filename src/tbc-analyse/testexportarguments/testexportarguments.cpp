@@ -22,9 +22,10 @@
 
 ************************************************************************/
 
-// Tests must assert even in Release builds, where NDEBUG would otherwise
-// compile every assert() away
+// The checks below are assert()s: keep them in Release builds (-DNDEBUG),
+// where they would otherwise compile to nothing and the test always pass.
 #undef NDEBUG
+
 #include <cassert>
 #include <iostream>
 #include <QCoreApplication>

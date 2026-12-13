@@ -125,6 +125,9 @@ QStringList defaultExecutableSearchDirs()
     const QString appDir = QCoreApplication::applicationDirPath();
     if (!appDir.isEmpty()) {
         appendUniqueDir(appDir);
+        // Loader-launched bundle (applicationDirPath() is usr/lib) without the
+        // TBC_TOOLS_APP_BIN_DIR override: usr/lib -> usr/bin
+        appendUniqueDir(QDir::cleanPath(QDir(appDir).filePath(QStringLiteral("../bin"))));
 
         QDir parentDir(appDir);
         for (int i = 0; i < 4; ++i) {

@@ -50,6 +50,7 @@ struct Result {
     QProcess::ExitStatus exitStatus = QProcess::CrashExit;
     QByteArray standardOutput;
     QByteArray standardError;
+    QString errorString; // QProcess::errorString() when the program did not start
 };
 
 // Run program with arguments, collecting its output.

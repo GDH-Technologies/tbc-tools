@@ -13,6 +13,7 @@
 #include "processshutdown.h"
 
 #include "tbc/uistyle.h"
+#include "timecodestream.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -43,6 +44,7 @@
 #include <QAbstractItemView>
 #include <QSizePolicy>
 #include <QSplitter>
+#include <QStandardItemModel>
 #include <QTimer>
 #include <QUrl>
 #include <algorithm>
@@ -726,7 +728,9 @@ OutputResamplePlan outputResamplePlanForModes(int system,
     if (outputResolutionMode == QStringLiteral("default_safe")
         || outputResolutionMode == QStringLiteral("bt601_720")) {
         plan.width = 720;
-        plan.sampleAspectRatio = bt601NonSquareSarForSystem(system);
+        // Rec.601 sampling: 10:11 for 525-line systems (as --d1 flags it)
+        plan.sampleAspectRatio = is625LineSystem(system) ? bt601NonSquareSarForSystem(system)
+                                                         : QStringLiteral("10/11");
     } else if ((outputResolutionMode == QStringLiteral("ntsc_480_43")
                 || outputResolutionMode == QStringLiteral("ntsc_480_169"))
                && !is625LineSystem(system)) {
@@ -1034,33 +1038,57 @@ bool parseProgressLine(const QString &line, ExportDialog::ExportProcessStat *sta
         || parseCompletionSummaryLine(line, stat);
 }
 
+// Directories searched for the export tools, and prepended to the export's
+// PATH. The Linux AppImage/tar launchers exec the real ELF through the bundled
+// glibc loader, so applicationDirPath() is the loader's usr/lib dir, not
+// usr/bin. The launcher exports the real binary dir: search it first so the
+// bundled siblings win. The rest are ExportArguments::defaultExecutableSearchDirs().
+QStringList exportToolSearchDirs()
+{
+    QStringList candidateDirs;
+    auto appendUniqueDir = [&candidateDirs](const QString &dirPath) {
+        if (!dirPath.isEmpty() && !candidateDirs.contains(dirPath, Qt::CaseInsensitive)) {
+            candidateDirs << dirPath;
+        }
+    };
+    appendUniqueDir(qEnvironmentVariable("TBC_TOOLS_APP_BIN_DIR"));
+    for (const QString &dir : ExportArguments::defaultExecutableSearchDirs()) {
+        appendUniqueDir(dir);
+    }
+    return candidateDirs;
+}
+
 bool executableSupportsOption(const QString &program, const QString &option)
 {
     if (program.isEmpty() || option.isEmpty()) {
         return false;
     }
 
-    static QHash<QString, bool> supportCache;
-    const QString cacheKey = program + QStringLiteral("|") + option;
-    if (supportCache.contains(cacheKey)) {
-        return supportCache.value(cacheKey);
+    // One `--help` per executable, cached as text. A probe that fails is not
+    // cached, so the next call retries: caching a failure as "option not
+    // supported" silently dropped --overcorrect/--d1/... from exports for the
+    // rest of the session. Through ProcessProgressRunner, so the GUI keeps its
+    // event loop while the probe runs (a slow one gets a progress dialog with
+    // Cancel) and no timeout can cut a slow first launch short.
+    static QHash<QString, QString> helpTextCache;
+    auto cached = helpTextCache.constFind(program);
+    if (cached == helpTextCache.constEnd()) {
+        QString helpOutput;
+        ProcessProgressRunner::Options options;
+        options.onLine = [&helpOutput](const QString &line, int *, QString *) {
+            helpOutput += line + QLatin1Char('\n');
+        };
+        const ProcessProgressRunner::Result result = ProcessProgressRunner::run(
+            program, {QStringLiteral("--help")}, QApplication::activeWindow(),
+            ExportDialog::tr("Checking %1...").arg(QFileInfo(program).fileName()), options);
+        if (result.status != ProcessProgressRunner::Result::Finished
+            || result.exitStatus != QProcess::NormalExit) {
+            qWarning() << "Unable to probe" << program << "--help for option support";
+            return false;
+        }
+        cached = helpTextCache.insert(program, helpOutput);
     }
-
-    // Through ProcessProgressRunner, so the GUI keeps its event loop while the
-    // probe runs (a slow one gets a progress dialog with Cancel)
-    QString helpOutput;
-    ProcessProgressRunner::Options options;
-    options.onLine = [&helpOutput](const QString &line, int *, QString *) {
-        helpOutput += line + QLatin1Char('\n');
-    };
-    const ProcessProgressRunner::Result result = ProcessProgressRunner::run(
-        program, {QStringLiteral("--help")}, QApplication::activeWindow(),
-        ExportDialog::tr("Checking %1...").arg(QFileInfo(program).fileName()), options);
-    const bool supportsOption = result.status == ProcessProgressRunner::Result::Finished
-                                && helpOutput.contains(option);
-
-    supportCache.insert(cacheKey, supportsOption);
-    return supportsOption;
+    return cached->contains(option);
 }
 
 bool executableSupportsD1OutputSizing(const QString &program)
@@ -1071,12 +1099,19 @@ bool executableSupportsD1OutputSizing(const QString &program)
 
 bool shouldUseD1OutputSizing(const QString &resolutionMode, const QString &outputResolutionMode)
 {
+    // --d1 is the Rec.601 raster of the active area. A reframed active area
+    // (the line options passed with it) keeps its lines in place there, with
+    // black where it leaves lines out.
     if (resolutionMode != QStringLiteral("active_area")) {
         return false;
     }
 
+    // SD 720x480 is the D1 525-line raster less four lines at the top and
+    // two at the bottom.
     return outputResolutionMode == QStringLiteral("default_safe")
-           || outputResolutionMode == QStringLiteral("bt601_720");
+           || outputResolutionMode == QStringLiteral("bt601_720")
+           || outputResolutionMode == QStringLiteral("ntsc_480_43")
+           || outputResolutionMode == QStringLiteral("ntsc_480_169");
 }
 
 QString normalizedProxyCodecId(const QString &proxyCodecId)
@@ -1116,23 +1151,9 @@ QString dropoutInterfieldCorrectionValue(const TbcSource *source, const QString 
     }
 }
 
-QString formatVitcTimecodeForFfmpeg(const VitcDecoder::Vitc &vitc)
-{
-    if (!vitc.isValid) {
-        return QString();
-    }
-    const QChar separator = vitc.isDropFrame ? QLatin1Char(';') : QLatin1Char(':');
-    return QStringLiteral("%1:%2:%3%4%5")
-        .arg(vitc.hour, 2, 10, QLatin1Char('0'))
-        .arg(vitc.minute, 2, 10, QLatin1Char('0'))
-        .arg(vitc.second, 2, 10, QLatin1Char('0'))
-        .arg(separator)
-        .arg(vitc.frame, 2, 10, QLatin1Char('0'));
-}
-
-QString firstValidVitcTimecodeForRange(const QString &metadataSnapshotPath,
-                                       int startFrameOneBased,
-                                       int lengthFrames)
+// The timecode the export starts on: that of its first frame in the timecode
+// track rebuilt from VITC, which is what tbc-video-export hands to FFmpeg.
+QString vitcStartTimecodeForFrame(const QString &metadataSnapshotPath, int startFrameOneBased)
 {
     if (metadataSnapshotPath.trimmed().isEmpty()) {
         return QString();
@@ -1142,38 +1163,7 @@ QString firstValidVitcTimecodeForRange(const QString &metadataSnapshotPath,
     if (!metadata.read(metadataSnapshotPath)) {
         return QString();
     }
-
-    const int totalFrames = metadata.getNumberOfFrames();
-    if (totalFrames < 1) {
-        return QString();
-    }
-
-    const int clampedStartFrame = qBound(1, qMax(1, startFrameOneBased), totalFrames);
-    const int maxLength = qMax(1, totalFrames - clampedStartFrame + 1);
-    const int clampedLength = qBound(1, qMax(1, lengthFrames), maxLength);
-    const int clampedEndFrame = qBound(clampedStartFrame,
-                                       clampedStartFrame + clampedLength - 1,
-                                       totalFrames);
-
-    const int startFieldOneBased = metadata.getFirstFieldNumber(clampedStartFrame);
-    const int endFieldOneBased = metadata.getSecondFieldNumber(clampedEndFrame);
-    if (startFieldOneBased < 1 || endFieldOneBased < startFieldOneBased) {
-        return QString();
-    }
-
-    const VideoSystem system = metadata.getVideoParameters().system;
-    for (int fieldNumber = startFieldOneBased; fieldNumber <= endFieldOneBased; ++fieldNumber) {
-        const TbcMetaData::Vitc &fieldVitc = metadata.getFieldVitc(fieldNumber);
-        if (!fieldVitc.inUse) {
-            continue;
-        }
-        const VitcDecoder::Vitc decoded = VitcDecoder::decode(fieldVitc.vitcData, system);
-        const QString timecode = formatVitcTimecodeForFfmpeg(decoded);
-        if (!timecode.isEmpty()) {
-            return timecode;
-        }
-    }
-    return QString();
+    return TimecodeStream::fromVitc(metadata).timecodeAt(qMax(1, startFrameOneBased) - 1).toString();
 }
 
 }
@@ -1658,8 +1648,16 @@ ExportDialog::ExportDialog(QWidget *parent) :
         outputAutoSet = false;
     });
     if (ui->profileComboBox) {
-        connect(ui->profileComboBox, &QComboBox::currentTextChanged, this,
-                [this](const QString &) { updateProfileDependentControls(); });
+        connect(ui->profileComboBox, &QComboBox::currentTextChanged, this, [this](const QString &) {
+            // D10 (IMX) is an MXF format (SMPTE 386M, muxed as mxf_d10): default
+            // the container to MXF when it is chosen; the user may still pick
+            // another afterwards.
+            if (selectedMainCodecId() == QStringLiteral("d10") && ui->mainContainerComboBox) {
+                ui->mainContainerComboBox->setCurrentIndex(
+                    ui->mainContainerComboBox->findData(QStringLiteral("mxf")));
+            }
+            updateProfileDependentControls();
+        });
     }
     const QList<QLineEdit *> audioTrackLineEdits = {
         ui->audio1LineEdit,
@@ -2665,6 +2663,44 @@ void ExportDialog::updateProfileDependentControls()
     const bool proxyRequested = ui
                                 && ui->generateProxyCheckBox
                                 && ui->generateProxyCheckBox->isChecked();
+    // ProRes and v210 are always 10-bit and D10 always 8-bit (their exporter
+    // profiles fix the pixel format and ignore --8bit/--10bit), so the
+    // bit-depth choice is shown locked rather than silently ignored.
+    const int fixedBitDepth = (proresSelected || mainCodecId == QStringLiteral("v210")) ? 10
+                              : mainCodecId == QStringLiteral("d10")                     ? 8
+                                                                                           : 0;
+    if (ui->mainBitDepthComboBox) {
+        if (fixedBitDepth != 0) {
+            const QSignalBlocker blocker(ui->mainBitDepthComboBox);
+            ui->mainBitDepthComboBox->setCurrentIndex(ui->mainBitDepthComboBox->findData(fixedBitDepth));
+        }
+        ui->mainBitDepthComboBox->setEnabled(canEdit && fixedBitDepth == 0);
+    }
+    if (ui->mainBitDepthLabel) {
+        ui->mainBitDepthLabel->setEnabled(canEdit && fixedBitDepth == 0);
+    }
+    // Containers FFmpeg cannot mux the selected codec into (no codec tag /
+    // essence container): such exports fail on the first frame, so those
+    // entries are disabled rather than offered. Verified by the export E2E
+    // matrix (scripts/test-export-e2e.py, profile-*-container-* cases).
+    if (auto *containerModel = ui->mainContainerComboBox
+                                   ? qobject_cast<QStandardItemModel *>(ui->mainContainerComboBox->model())
+                                   : nullptr) {
+        const QStringList unsupportedContainers =
+            (ffv1Selected || proresSelected)      ? QStringList{QStringLiteral("mp4")}
+            : mainCodecId == QStringLiteral("v210") ? QStringList{QStringLiteral("mxf"), QStringLiteral("mp4")}
+            : hevcSelected                        ? QStringList{QStringLiteral("mxf")}
+                                                  : QStringList();
+        for (int row = 0; row < containerModel->rowCount(); ++row) {
+            QStandardItem *item = containerModel->item(row);
+            item->setEnabled(!unsupportedContainers.contains(item->data(Qt::UserRole).toString()));
+        }
+        if (unsupportedContainers.contains(selectedMainContainerId())) {
+            const QSignalBlocker blocker(ui->mainContainerComboBox);
+            ui->mainContainerComboBox->setCurrentIndex(
+                ui->mainContainerComboBox->findData(QStringLiteral("mkv")));
+        }
+    }
     if (ui->ffv1SlicesLabel) {
         ui->ffv1SlicesLabel->setVisible(ffv1Selected);
         ui->ffv1SlicesLabel->setEnabled(canEdit && ffv1Selected);
@@ -2824,6 +2860,9 @@ void ExportDialog::updateAdvancedOptionsSummary()
     }
     if (advancedOptions.threads > 0) {
         active << tr("%1 threads").arg(advancedOptions.threads);
+    }
+    if (advancedOptions.ignoreLossyCodecWarnings) {
+        active << tr("no lossy warnings");
     }
     const QString joined = active.join(QStringLiteral(", "));
     ui->advancedOptionsSummaryLabel->setText(active.isEmpty()
@@ -3204,17 +3243,21 @@ void ExportDialog::on_exportButton_clicked()
     }
     if (isLossyProresProfileName(selectedProfile)) {
         const QString lossyWarning = proresLossyWarningText();
-        const QString promptText = tr("%1\n\nContinue with export?").arg(lossyWarning);
-        const QMessageBox::StandardButton warningChoice = QMessageBox::warning(
-            this,
-            tr("Lossy ProRes profile selected"),
-            promptText,
-            QMessageBox::Yes | QMessageBox::No,
-            QMessageBox::No);
-        if (warningChoice != QMessageBox::Yes) {
-            appendStatus(tr("Export cancelled: lossy ProRes profile warning not accepted."));
-            appendLog(tr("Export cancelled by user after lossy ProRes warning."));
-            return;
+        if (!advancedOptions.ignoreLossyCodecWarnings) {
+            const QString promptText =
+                tr("%1\n\nContinue with export?\n\n(Advanced options can turn this question off.)")
+                    .arg(lossyWarning);
+            const QMessageBox::StandardButton warningChoice = QMessageBox::warning(
+                this,
+                tr("Lossy ProRes profile selected"),
+                promptText,
+                QMessageBox::Yes | QMessageBox::No,
+                QMessageBox::No);
+            if (warningChoice != QMessageBox::Yes) {
+                appendStatus(tr("Export cancelled: lossy ProRes profile warning not accepted."));
+                appendLog(tr("Export cancelled by user after lossy ProRes warning."));
+                return;
+            }
         }
         appendLog(lossyWarning);
     }
@@ -3367,7 +3410,7 @@ void ExportDialog::on_exportButton_clicked()
         const bool useD1OutputSizing = outputResamplePlan.enabled
                                        && shouldUseD1OutputSizing(resolutionMode, outputResolutionMode)
                                        && supportsD1OutputSizing
-                                       && !deinterlacedOutputProfile;
+                                       && (outputResamplePlan.height != 480 || supportsAppendVideoFilter);
         if (outputResamplePlan.enabled) {
             if (useD1OutputSizing) {
                 appendLog(tr("Output resolution mode '%1' will export %2x%3 with SAR %4 using --d1.")
@@ -3555,9 +3598,7 @@ bool ExportDialog::startExportJob(const ExportJob &job, QString *errorMessage)
         }
     }
 
-    const QString vitcFfmpegTimecode = firstValidVitcTimecodeForRange(queueSnapshotPath,
-                                                                       job.startFrameOneBased,
-                                                                       job.lengthFrames);
+    const QString vitcFfmpegTimecode = vitcStartTimecodeForFrame(queueSnapshotPath, job.startFrameOneBased);
     if (!vitcFfmpegTimecode.isEmpty()) {
         appendLog(tr("VITC start timecode (FFmpeg style): %1").arg(vitcFfmpegTimecode));
     } else {
@@ -3650,7 +3691,7 @@ bool ExportDialog::startExportJob(const ExportJob &job, QString *errorMessage)
     exportProcess->setWorkingDirectory(QFileInfo(currentInputFile).absolutePath());
     QProcessEnvironment launchEnvironment = QProcessEnvironment::systemEnvironment();
     {
-        const QStringList prependDirs = ExportArguments::defaultExecutableSearchDirs();
+        const QStringList prependDirs = exportToolSearchDirs();
         QStringList pathEntries = launchEnvironment.value(QStringLiteral("PATH"))
                                       .split(QDir::listSeparator(), Qt::SkipEmptyParts);
         prependUniquePathEntries(&pathEntries, prependDirs);
@@ -4516,7 +4557,7 @@ void ExportDialog::setBusy(bool busy)
 
 QString ExportDialog::resolveVideoExportPath() const
 {
-    const QStringList candidateDirs = ExportArguments::defaultExecutableSearchDirs();
+    const QStringList candidateDirs = exportToolSearchDirs();
 
     QStringList candidateNames;
 #if defined(Q_OS_WIN)
@@ -4529,7 +4570,7 @@ QString ExportDialog::resolveVideoExportPath() const
         for (const QString &name : candidateNames) {
             const QString candidate = QDir(dir).filePath(name);
             QFileInfo candidateInfo(candidate);
-            if (candidateInfo.exists() && candidateInfo.isExecutable()) {
+            if (candidateInfo.isFile() && candidateInfo.isExecutable()) {
                 return candidate;
             }
         }
@@ -4544,7 +4585,7 @@ QString ExportDialog::resolveVideoExportPath() const
 
 QString ExportDialog::resolveFfmpegPath(const QString &toolName) const
 {
-    const QStringList candidateDirs = ExportArguments::defaultExecutableSearchDirs();
+    const QStringList candidateDirs = exportToolSearchDirs();
 
     QStringList candidateNames;
 #if defined(Q_OS_WIN)
@@ -4557,7 +4598,7 @@ QString ExportDialog::resolveFfmpegPath(const QString &toolName) const
         for (const QString &name : candidateNames) {
             const QString candidate = QDir(dir).filePath(name);
             QFileInfo candidateInfo(candidate);
-            if (candidateInfo.exists() && candidateInfo.isExecutable()) {
+            if (candidateInfo.isFile() && candidateInfo.isExecutable()) {
                 return candidate;
             }
         }
@@ -5031,7 +5072,7 @@ bool ExportDialog::startProxyExport(QString *errorMessage, bool forceOverwrite)
 
     exportProcess->setWorkingDirectory(QFileInfo(currentInputFile).absolutePath());
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-    const QStringList prependDirs = ExportArguments::defaultExecutableSearchDirs();
+    const QStringList prependDirs = exportToolSearchDirs();
     QStringList pathEntries = env.value(QStringLiteral("PATH"))
                                   .split(QDir::listSeparator(), Qt::SkipEmptyParts);
     prependUniquePathEntries(&pathEntries, prependDirs);
@@ -5360,18 +5401,14 @@ QStringList ExportDialog::buildArguments(QString *errorMessage, const QString &i
 
     const QString normalizedDecoderName = videoParameters.chromaDecoder.trimmed().toLower();
     // MONO cannot decode the chroma pass of a split (Y+C) source: the merged
-    // export needs U/V planes, and MONO emits GRAY16. Export the luma TBC
-    // alone instead, so the chroma TBC is never read and the output is gray.
+    // export needs U/V planes, and MONO emits GRAY16. tbc-video-export takes
+    // MONO on a Y/C source as luma only: it exports the luma TBC alone, so the
+    // chroma TBC is never read and the output is gray. The user's MONO is
+    // passed as it is (never swapped for --luma-only, which the exporter
+    // refuses alongside --chroma-decoder).
     const bool lumaOnly = ExportArguments::shouldExportLumaOnly(isSplitSource, normalizedDecoderName);
     if (lumaOnly) {
-        if (!executableSupportsOption(exportPath, QStringLiteral("--luma-only"))) {
-            if (errorMessage) {
-                *errorMessage = unsupportedOptionError(tr("Mono export of a Y/C source"),
-                                                       QStringLiteral("--luma-only"));
-            }
-            return QStringList();
-        }
-        args << QStringLiteral("--luma-only");
+        args << QStringLiteral("--chroma-decoder") << normalizedDecoderName;
         // ProRes 422 can't encode gray; keep the stream at its profile's 4:2:2
         if (ExportArguments::lumaOnlyNeedsYuv422(profile)) {
             args << QStringLiteral("--yuv422");
@@ -5504,23 +5541,22 @@ QStringList ExportDialog::buildArguments(QString *errorMessage, const QString &i
         const bool supportsD1OutputSizing = executableSupportsD1OutputSizing(exportPath);
         const bool supportsAppendVideoFilter =
             executableSupportsOption(exportPath, QStringLiteral("--append-video-filter"));
-        const bool requiresD1OutputSizing = outputResamplePlan.enabled
-                                            && shouldUseD1OutputSizing(resolutionMode,
-                                                                       outputResolutionMode);
-        const bool mainProfileIsDeinterlaced = isWebProfileName(selectedExportProfileName());
-        const bool proxyNtscD1Fallback = requiresD1OutputSizing
-                                         && usingProfileOverride
-                                         && deinterlacedOutputProfile
-                                         && isNtscSystem
-                                         && !mainProfileIsDeinterlaced
-                                         && !supportsAppendVideoFilter
-                                         && supportsD1OutputSizing;
-        const bool useD1OutputSizing = requiresD1OutputSizing
+        // Letterbox crop keeps its cropped height: tbc-video-export rejects
+        // --d1 with --letterbox and applies no D1 sizing to it.
+        const bool sd480 = outputResamplePlan.height == 480;
+        const bool useD1OutputSizing = outputResamplePlan.enabled
+                                       && !letterboxCropRequested
+                                       && shouldUseD1OutputSizing(resolutionMode, outputResolutionMode)
                                        && supportsD1OutputSizing
-                                       && (!deinterlacedOutputProfile || proxyNtscD1Fallback);
+                                       && (!sd480 || supportsAppendVideoFilter);
         if (useD1OutputSizing) {
             args << QStringLiteral("--d1");
-        } else if (outputResamplePlan.enabled && supportsAppendVideoFilter) {
+            if (sd480) {
+                // Four lines off the top keeps the field order of the 486-line raster
+                args << QStringLiteral("--append-video-filter")
+                     << QStringLiteral("crop=720:480:0:4,setsar=%1").arg(outputResamplePlan.sampleAspectRatio);
+            }
+        } else if (outputResamplePlan.enabled && !letterboxCropRequested && supportsAppendVideoFilter) {
             const QString filterExpr = outputResampleFilter(outputResamplePlan,
                                                             !deinterlacedOutputProfile);
             if (!filterExpr.isEmpty()) {
@@ -5626,7 +5662,11 @@ QString ExportDialog::createTemporaryExportConfig(QString *errorMessage,
         if (dumpResult.status == ProcessProgressRunner::Result::FailedToStart) {
             cleanupDumpDir();
             if (errorMessage) {
-                *errorMessage = tr("Failed to start export config generation.");
+                // Name what was run and why it would not start: "the wrong
+                // tbc-video-export was picked" and "it is not there" look the
+                // same without them.
+                *errorMessage = tr("Failed to start export config generation: %1 (%2)")
+                                    .arg(QDir::toNativeSeparators(exportPath), dumpResult.errorString);
             }
             return QString();
         }
@@ -5721,8 +5761,10 @@ QString ExportDialog::createTemporaryExportConfig(QString *errorMessage,
         opts.append(48000);
         opts.append(QStringLiteral("-b:a"));
         opts.append(QStringLiteral("256K"));
+        // FFmpeg's AAC encoder only accepts float planar input; the 16/24
+        // naming is a bitrate tier for this lossy codec.
         opts.append(QStringLiteral("-sample_fmt"));
-        opts.append(QStringLiteral("s16"));
+        opts.append(QStringLiteral("fltp"));
         aac16Profile.insert(QStringLiteral("opts"), opts);
         upsertAudioProfile(aac16Profile);
     }
@@ -5737,7 +5779,7 @@ QString ExportDialog::createTemporaryExportConfig(QString *errorMessage,
         opts.append(QStringLiteral("-b:a"));
         opts.append(QStringLiteral("320K"));
         opts.append(QStringLiteral("-sample_fmt"));
-        opts.append(QStringLiteral("s32"));
+        opts.append(QStringLiteral("fltp"));
         aac24Profile.insert(QStringLiteral("opts"), opts);
         upsertAudioProfile(aac24Profile);
     }
@@ -5766,8 +5808,9 @@ QString ExportDialog::createTemporaryExportConfig(QString *errorMessage,
         opts.append(48000);
         opts.append(QStringLiteral("-b:a"));
         opts.append(QStringLiteral("256K"));
+        // libopus accepts s16 or float; float keeps >16-bit precision.
         opts.append(QStringLiteral("-sample_fmt"));
-        opts.append(QStringLiteral("s32"));
+        opts.append(QStringLiteral("flt"));
         opus24Profile.insert(QStringLiteral("opts"), opts);
         upsertAudioProfile(opus24Profile);
     }
@@ -6068,10 +6111,6 @@ void ExportDialog::cleanupTemporaryMetadataSnapshot()
         QFile::remove(temporaryExportConfigPath);
         temporaryExportConfigPath.clear();
     }
-    for (const QString &path : temporaryAudioTrackPaths) {
-        QFile::remove(path);
-    }
-    temporaryAudioTrackPaths.clear();
     cleanupSourceStorageTemporaryRoot();
 }
 
@@ -6089,19 +6128,22 @@ void ExportDialog::cleanupSourceStorageTemporaryRoot()
     if (!tempDir.exists()) {
         return;
     }
-    // Best-effort removal of our own leftover temp files (always prefixed "tbc-analyse-").
-    const QStringList leftovers = tempDir.entryList(
+    // This run's own temp files were already removed by path. Sweep only
+    // stale leftovers (crashed runs): another tbc-analyse instance exporting
+    // from the same source folder shares this directory, and deleting its
+    // live config/metadata snapshot makes that export fail mid-run.
+    const QDateTime staleBefore = QDateTime::currentDateTime().addDays(-1);
+    const QFileInfoList leftovers = tempDir.entryInfoList(
         QStringList() << QStringLiteral("tbc-analyse-*"),
         QDir::Files | QDir::NoDotAndDotDot);
-    for (const QString &name : leftovers) {
-        QFile::remove(tempDir.filePath(name));
+    for (const QFileInfo &leftover : leftovers) {
+        if (leftover.lastModified() < staleBefore) {
+            QFile::remove(leftover.absoluteFilePath());
+        }
     }
-    // Only drop the folder itself when nothing else remains, so we never
-    // clobber files we do not own.
-    const QStringList remaining = tempDir.entryList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot);
-    if (remaining.isEmpty()) {
-        tempDir.removeRecursively();
-    }
+    // Drop the folder only if empty; rmdir is atomic, so files another
+    // instance creates meanwhile are never removed.
+    QDir().rmdir(tempRoot);
 }
 
 void ExportDialog::appendStatus(const QString &message)
