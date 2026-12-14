@@ -213,12 +213,6 @@ def bar_problems(env, path: Path, layout: str):
 # a failure is reported as XFAIL (not failing the suite), a pass as XPASS so
 # the entry gets removed. Never park a new failure here without a diagnosis.
 KNOWN_ISSUES = {
-    # FFmpeg 9 has no v410 encoder (removed with FF_API_V408_CODECID,
-    # 0438966d84), so the v410 profile cannot export on any platform.
-    **dict.fromkeys(
-        ("profile-v410-pal_cvbs", "profile-v410-ntsc_cvbs"),
-        "FFmpeg 9 has no v410 encoder",
-    ),
     # GDH fork: the .tbc.db schema allows only NTSC/PAL/PAL_M, so a SECAM or
     # ME-SECAM capture's database says PAL with chroma_decoder secam. The fork's
     # tbc-analyse opens the .tbc.db beside a .tbc.json first, so these export

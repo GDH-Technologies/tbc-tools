@@ -314,9 +314,12 @@ DEFAULT_CONFIG: JsonConfig = {
         {
             "name": "v410",
             "description": "V410",
-            "codec": "v410",
+            # FFmpeg 9 removed the v410 encoder; v410 is rawvideo in the
+            # v30xle layout (same 10-bit samples) under the v410 fourcc.
+            "codec": "rawvideo",
             "video_format": "yuv422p10le",
             "container": "mov",
+            "opts": ["-pix_fmt", "v30xle", "-tag:v", "v410"],
         },
         {
             "name": "j2k",
