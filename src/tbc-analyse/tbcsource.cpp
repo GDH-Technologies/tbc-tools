@@ -12,6 +12,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <utility>
 #include <QDir>
 #include <QDateTime>
 #include <QFile>
@@ -795,12 +796,24 @@ void TbcSource::unloadSource()
 // Start saving the metadata file for the current source
 void TbcSource::saveSourceMetadata()
 {
+    // vhs-decode numbers a field it repeated (to cover a skipped one) like the
+    // original, which the database cannot hold. Number the fields by their
+    // position in the .tbc, here rather than in the thread: the GUI reads the
+    // metadata while the save runs.
+    renumberedFields += metaData.repairFieldNumbering();
+
     // Start a background saving thread
     tbcDebugStream() << "TbcSource::saveSourceMetadata(): Starting background save thread";
     disconnect(&watcher, &QFutureWatcher<bool>::finished, nullptr, nullptr);
     connect(&watcher, &QFutureWatcher<bool>::finished, this, &TbcSource::finishBackgroundSave);
     future = QtConcurrent::run(&TbcSource::startBackgroundSave, this, currentMetadataFilename);
     watcher.setFuture(future);
+}
+
+// How many fields saving has renumbered since this was last asked
+qint32 TbcSource::takeRenumberedFields()
+{
+    return std::exchange(renumberedFields, 0);
 }
 
 // Method returns true is a TBC source is loaded
@@ -1883,6 +1896,7 @@ void TbcSource::resetState()
     sourceReady = false;
     sourceMode = ONE_SOURCE;
     metadataOnly = false;
+    renumberedFields = 0;
     requestedMetadataFilename.clear();
 
     // Cache state

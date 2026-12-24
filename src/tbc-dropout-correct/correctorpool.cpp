@@ -139,7 +139,17 @@ bool CorrectorPool::process()
                processedFrames / totalSecs << "FPS )";
 
     qInfo() << "Creating metadata file for drop-out corrected TBC...";
-    metaData[0]->write(outputMetadataFilename);
+    // The output TBC holds the source's fields in order, so number them by
+    // position: a vhs-decode source can repeat a field number, which the
+    // database cannot hold
+    if (const qint32 renumbered = metaData[0]->repairFieldNumbering(); renumbered > 0) {
+        qWarning() << "Renumbered" << renumbered << "field(s) by their position in the TBC; none dropped";
+    }
+    if (!metaData[0]->write(outputMetadataFilename)) {
+        qCritical() << "Could not write the metadata file" << outputMetadataFilename;
+        targetVideo.close();
+        return false;
+    }
 
     // Close the target video
     targetVideo.close();

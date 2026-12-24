@@ -9153,8 +9153,21 @@ void MainWindow::onSourceLoaded(bool success)
 void MainWindow::onSourceSaved(bool success)
 {
     tbcDebugStream() << "MainWindow::onSourceSaved(): Called";
-    sourceOperationInProgress = false;
     busyProgress->hide();
+
+    // While sourceOperationInProgress still holds off a close or another open
+    if (success) {
+        const qint32 renumberedFields = tbcSource.takeRenumberedFields();
+        if (renumberedFields > 0) {
+            QMessageBox::information(
+                this, tr("Field numbers repaired"),
+                tr("The metadata was saved.\n\n"
+                   "Some of this decode's field numbers were repeated or missing, so %n field(s) "
+                   "were renumbered to match their position in the TBC file. No field was removed, "
+                   "and the metadata as it was before is kept in a .bup file.", nullptr, renumberedFields));
+        }
+    }
+    sourceOperationInProgress = false;
 
     if (success) {
         setWindowModified(false);

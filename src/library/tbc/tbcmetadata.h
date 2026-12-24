@@ -476,8 +476,10 @@ public:
     // seqNo changed. Nothing is dropped: entry i is the field at position i
     // in the .tbc, a repeated field included, so dropping an entry would
     // shift every later field's metadata onto the wrong picture and break
-    // the field parity. Only for an explicit operator-driven repair, never
-    // automatic.
+    // the field parity. Never called on load: a caller that writes the
+    // metadata out runs it first and tells the user (tbc-analyse's Save,
+    // tbc-dropout-correct, tbc-metadata-converter --repair), because
+    // writeSqlite() refuses broken numbering.
     qint32 repairFieldNumbering();
 
     void setNumberOfFields(qint32 numberOfFields);
