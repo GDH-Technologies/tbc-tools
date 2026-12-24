@@ -93,7 +93,11 @@ bool DecoderPool::process()
 
     // Write the metadata file
     qInfo() << "Writing metadata file...";
-    metaData.write(outputMetadataFilename);
+    if (!metaData.write(outputMetadataFilename)) {
+        qCritical() << "Could not write the metadata file" << outputMetadataFilename;
+        sourceVideo.close();
+        return false;
+    }
     qInfo() << "VBI processing complete";
 
     // Close the source video

@@ -117,7 +117,11 @@ bool StackingPool::process()
         qInfo() << "Stacking found " << skippedFrame << "corrupted frame";
     }
     qInfo() << "Creating metadata file for stacked TBC...";
-    correctMetaData().write(outputMetadataFilename);
+    if (!correctMetaData().write(outputMetadataFilename)) {
+        qCritical() << "Could not write the metadata file" << outputMetadataFilename;
+        targetVideo.close();
+        return false;
+    }
 
     // Close the target video
     targetVideo.close();

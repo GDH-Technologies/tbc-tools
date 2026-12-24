@@ -196,6 +196,10 @@ This preserves a rollback copy while avoiding partial writes.
 
 The `.tbc.db` is the canonical store and the `.tbc.json` its projection, so the save is SQLite first: a database source is written and then a `.tbc.json` sibling, when one exists, is rewritten from the same records; a source that only has a `.tbc.json` gets a `.tbc.db` created beside it (the conversion tbc-metadata-converter performs) before the JSON is rewritten, and the reload after the save opens the database. Opening a `.tbc.json` that has a `.tbc.db` beside it opens the database. Segments (edited in the Segments Viewer, or derived when the file was opened) are saved with everything else, and the [shot boundaries](tbc-segments-glossary.md#shot-boundary) are written back into the new `.tbc.db` straight after.
 
+### Repeated field numbers
+
+When a decode skips a field, vhs-decode writes an earlier field again to keep the field order, under that field's number. The `.tbc.db` holds one field per number, so the save renumbers every field by its position in the TBC file. No field is removed. A message says how many fields were renumbered, and the metadata as the decoder wrote it is kept in the `.bup` file. Opening a file never renumbers it. A `.tbc.db` that an older version saved with a field missing doesn't open: convert the `.tbc.json` again with `tbc-metadata-converter --repair`.
+
 ### JSON temp/backup handling
 
 JSON metadata remains JSON throughout this workflow, including temporary and backup file names such as `.json.new` and `.json.bup`.

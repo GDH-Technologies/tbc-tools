@@ -111,6 +111,7 @@ public:
     bool getIsSourceLoaded() const;
     bool getIsMetadataOnly() const;
     void saveSourceMetadata();
+    qint32 takeRenumberedFields();
     bool writeMetadataSnapshot(const QString &metadataFilename, QString *errorMessage = nullptr) const;
     QString getCurrentSourceFilename() const;
     QString getCurrentMetadataFilename() const;
@@ -286,6 +287,7 @@ private:
     QString requestedMetadataFilename;
     QString lastIOError;
     bool segmentsDerivedAtLoad = false;
+    qint32 renumberedFields = 0;
 
     // Chroma decoder objects
     ChromaDecoders decoders;

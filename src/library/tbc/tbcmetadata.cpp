@@ -1245,9 +1245,11 @@ bool TbcMetaData::read(QString fileName)
         // database that declares one more field than it stores, with a hole
         // where the loser went. readFields() appends row by row, so past that
         // hole getField(n) silently returns the wrong field, and the last
-        // field number walks off the end of the vector. The JSON path has
-        // always refused this; refuse it here too rather than hand every
-        // consumer metadata that lies about its own shape.
+        // field number walks off the end of the vector. Refuse it rather than
+        // hand every consumer metadata that lies about its own shape.
+        // writeSqlite() no longer produces such a file, but older builds did.
+        // (A JSON with a repeated seqNo still loads: its array keeps every
+        // field, in .tbc order.)
         const FieldNumbering numbering = checkFieldNumbering();
         if (!numbering.isValid) {
             lastReadError = QStringLiteral("SQLite file invalid: %1. Reconvert it from the .tbc.json "
@@ -1330,6 +1332,19 @@ QString TbcMetaData::effectiveDecoderName() const
 // Write (create or update) the canonical SQLite file
 bool TbcMetaData::writeSqlite(const QString &fileName, const SqliteWriteScope &scope) const
 {
+    // Before the file is touched: field_record is keyed on (capture_id,
+    // field_id) and written with INSERT OR REPLACE, so a repeated seqNo would
+    // drop a row and leave a database that read() refuses. Say so here rather
+    // than report a save that cannot be opened again.
+    const FieldNumbering numbering = checkFieldNumbering();
+    if (!numbering.isValid) {
+        qCritical().noquote() << "Not writing" << fileName + ": the field numbering is broken:"
+                              << numbering.summary();
+        qCritical() << "Convert the .tbc.json with tbc-metadata-converter --repair first; it renumbers"
+                       " every field by its position in the .tbc and drops none";
+        return false;
+    }
+
     // Check if we're updating an existing file or creating a new one
     bool isUpdate = QFileInfo::exists(fileName);
     int captureId = 1; // Default for new files

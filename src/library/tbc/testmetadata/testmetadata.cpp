@@ -805,6 +805,29 @@ void testFieldNumberingIntegrity()
         CHECK(broken.firstBadSeqNo == 3);
         CHECK(!broken.summary().isEmpty());
 
+        // SQLite cannot hold it, so nothing is written, and a database already
+        // there keeps its rows. The qCritical lines here are expected.
+        QTemporaryDir dir;
+        CHECK(dir.isValid());
+        const QString dbPath = dir.filePath(QStringLiteral("repeated.tbc.db"));
+        CHECK(!metaData.write(dbPath));
+        CHECK(!QFileInfo::exists(dbPath));
+        TbcMetaData sound;
+        buildMetadata(sound, 8, false);
+        CHECK(sound.write(dbPath));
+        CHECK(!metaData.write(dbPath));
+        CHECK(queryInt(dbPath, QStringLiteral("SELECT COUNT(*) FROM field_record")) == 8);
+        const QString jsonPath = dir.filePath(QStringLiteral("other.tbc.json"));
+        CHECK(!metaData.writeWithProjection(jsonPath));
+        CHECK(!QFileInfo::exists(jsonPath));
+
+        // A JSON holds every entry as it is
+        CHECK(metaData.write(jsonPath));
+        TbcMetaData fromJson;
+        CHECK(fromJson.read(jsonPath));
+        CHECK(fromJson.getNumberOfFields() == 8);
+        CHECK(fromJson.getField(5).seqNo == 3);
+
         // Entries 5 and 6 take their position's number; nothing is dropped
         CHECK(metaData.repairFieldNumbering() == 2);
         CHECK(metaData.getNumberOfFields() == 8);
@@ -818,6 +841,12 @@ void testFieldNumberingIntegrity()
         // Each entry still describes the .tbc field at its position
         CHECK(metaData.getField(5).fileLoc == field3Loc);
         CHECK(metaData.getField(6).fileLoc == field6Loc);
+
+        // ...and now it saves and reopens
+        CHECK(metaData.write(dbPath));
+        TbcMetaData reopened;
+        CHECK(reopened.read(dbPath));
+        CHECK(reopened.getNumberOfFields() == 8);
 
         // Sound numbering is left alone
         CHECK(metaData.repairFieldNumbering() == 0);
