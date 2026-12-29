@@ -87,7 +87,7 @@ class TestOutput:
             "format_profile": "Main@L3@Main",
             "encoding_settings": [
                 "crf=23.0",
-                "interlace=1",
+                "interlace=0",
             ],
         },
         "h265_lossless": {
@@ -95,7 +95,7 @@ class TestOutput:
             # MediaInfo < 24 names the HEVC RExt 4:2:2 10 profile, newer
             # releases report its family ("Format Range")
             "format_profile": ("Main 4:2:2 10@L8.5@Main", "Format Range@L8.5@Main"),
-            "encoding_settings": ["interlace=1", " lossless "],
+            "encoding_settings": ["interlace=0", " lossless "],
         },
         "h265_web": {
             "format": "HEVC",

@@ -487,6 +487,18 @@ def verify_output(env: Env, case: Case, out_base: Path, export_output: str = "")
     wanted_orders = (wanted_orders,) if isinstance(wanted_orders, str) else wanted_orders
     if order not in wanted_orders:
         problems.append(f"field_order {order}, expected one of {', '.join(wanted_orders)}")
+    # HEVC has no usable per-frame interlace flag: ffprobe reports a frame as
+    # interlaced only when it is tagged as a single field (x265 interlace=).
+    # These are whole frames, and readers drop half of each such pair.
+    if video.get("codec_name") == "hevc":
+        code, out, err = run(env.ffprobe + ["-v", "error", "-select_streams", "v:0", "-show_entries",
+                                            "frame=interlaced_frame", "-of", "json", str(main)],
+                             os.environ, None, 300)
+        flags = [f.get("interlaced_frame") for f in json.loads(out or "{}").get("frames", [])]
+        if code != 0 or not flags:
+            problems.append(f"could not read the HEVC frame flags (ffprobe exit {code}): {err.strip()}")
+        elif any(flags):
+            problems.append(f"{sum(map(bool, flags))} of {len(flags)} HEVC frames are tagged as single fields")
     if expect.get("field_order_matches_resolved"):
         # the file must display the field order the exporter resolved
         resolved = re.search(r"Frame Type:\s+\S+ -> (tff|bff)", export_output)

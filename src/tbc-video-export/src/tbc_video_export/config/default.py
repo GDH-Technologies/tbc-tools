@@ -632,6 +632,10 @@ DEFAULT_CONFIG: JsonConfig = {
             ],
             "hardware_accel": "videotoolbox",
         },
+        # Never set x265's interlace= here. FFmpeg hands x265 whole frames, and
+        # interlace= tags each one as a single field (alternating top/bottom),
+        # so readers pair them up and lose frames. The container carries the
+        # field order.
         {
             "name": "x265",
             "description": "H.265 HEVC - x265",
@@ -645,8 +649,6 @@ DEFAULT_CONFIG: JsonConfig = {
                 "slow",
                 "-movflags",
                 "+faststart",
-                "-x265-params",
-                "interlace=1",
             ],
         },
         {
@@ -661,7 +663,7 @@ DEFAULT_CONFIG: JsonConfig = {
                 "-movflags",
                 "+faststart",
                 "-x265-params",
-                "lossless=1:interlace=1",
+                "lossless=1",
             ],
         },
         {
