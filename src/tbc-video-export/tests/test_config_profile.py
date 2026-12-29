@@ -28,6 +28,17 @@ class TestProfile:
         assert len(config.audio_profiles) >= 0
         assert len(config.filter_profiles) >= 0
 
+    def test_x265_profiles_never_tag_frames_as_fields(self) -> None:
+        """x265 interlace= tags whole frames as single fields; readers then drop frames."""
+        opts = [
+            str(opt)
+            for profile in Config().profiles
+            if profile.video_profile.codec == "libx265" and profile.video_profile.opts is not None
+            for opt in profile.video_profile.opts.data
+        ]
+        assert "lossless=1" in opts
+        assert not [opt for opt in opts if "interlace" in opt or "field" in opt]
+
     def test_invalid_config_profiles(self, mocker: MockFixture) -> None:  # noqa: D102
         invalid_config: JsonConfig = {}  # type: ignore
 

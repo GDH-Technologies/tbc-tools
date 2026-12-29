@@ -610,7 +610,7 @@ class WrapperFFmpeg(Wrapper):
 
         # Signal the source colour system (PAL/NTSC/SECAM) in the stream where
         # the codec carries it. x264/x265 take it inside their -params string,
-        # which profiles may already set (x265 interlace=1): merge, since a
+        # which profiles may already set (x265 lossless=1): merge, since a
         # second -x26x-params would replace the first.
         video_format = self._state.video_system_data.ffmpeg_config.video_format
         params_opt = {"libx264": "-x264-params", "libx265": "-x265-params"}.get(codec)

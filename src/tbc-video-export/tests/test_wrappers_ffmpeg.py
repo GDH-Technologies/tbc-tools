@@ -741,7 +741,7 @@ class TestWrappersFFmpeg:
 
     # Colour system signalling (FFmpegConfig.video_format): MPEG-2/D10 via
     # -video_format, x264/x265 via videoformat= merged into their -params
-    # (x265 profiles already carry interlace=1). SECAM/MESECAM must signal
+    # (x265_lossless already carries lossless=1). SECAM/MESECAM must signal
     # SECAM even though they share PAL's colour tags; PAL-M signals PAL.
     video_format_cases = [
         WrapperTestCase(
@@ -760,7 +760,8 @@ class TestWrappersFFmpeg:
         for profile, expected in (
             ("d10", {"-video_format", video_format}),
             ("h264", {"-x264-params", f"videoformat={video_format}"}),
-            ("h265", {"-x265-params", f"interlace=1:videoformat={video_format}"}),
+            ("h265", {"-x265-params", f"videoformat={video_format}"}),
+            ("h265_lossless", {"-x265-params", f"lossless=1:videoformat={video_format}"}),
         )
     ]
 
