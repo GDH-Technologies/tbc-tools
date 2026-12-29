@@ -10,7 +10,7 @@ name: "Self-hosted deploy"
 #               offline one is skipped instead of left queued for a day
 #   wm          fast-forward the local checkout's main, `nix profile upgrade`
 #               (builds and runs ctest: flake.nix doCheck), smoke test
-#   Linux fleet nix copy wm's installed closure to wf1, lws, cs0, cs1, install
+#   Linux fleet nix copy wm's installed closure to wf1, lws, cs0, install
 #               it there (a store hit, never a compile), smoke test
 #   air0        `nix profile upgrade` from github: (builds and tests), smoke
 #   win0        build, test and package on win0-test, then install the zip
@@ -75,7 +75,7 @@ jobs:
         # skipped). air0 and win0 are only checked for reachability; their
         # jobs run on their own runners.
         env:
-          FLEET: wf1 lws cs0 cs1
+          FLEET: wf1 lws cs0
         run: |
           set -uo pipefail
           SSH=(ssh -o BatchMode=yes -o ConnectTimeout=5)

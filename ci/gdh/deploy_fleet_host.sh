@@ -7,7 +7,7 @@
 # a content-filtered source (tbcSrc in flake.nix), so the github: flake at <sha>
 # evaluates to exactly the store path wm installed. The profile operation is
 # therefore a store hit, and --max-jobs 0 turns any divergence into a failure
-# instead of a compile. cs0 and cs1 are capture servers with four weak cores;
+# instead of a compile. cs0 is a capture server with four weak cores;
 # a surprise tbc-tools build there could cost a capture.
 set -euo pipefail
 
