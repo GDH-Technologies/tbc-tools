@@ -33,7 +33,7 @@ Load it and follow it. This file is the repo profile it asks for.
 | Default target | harrypm's newest plain `vX.Y.Z` tag (`git ls-remote --tags harrypm`). Use `harrypm/main` when asked. If `harrypm/main` is past the tag, ask which |
 | Worktree | `EnterWorktree` name `merge-upstream-YYYY-MM-DD`: Claude Code's native worktree, under `.claude/worktrees/merge-upstream-YYYY-MM-DD` on branch `worktree-merge-upstream-YYYY-MM-DD`, based on `origin/main`. Rename the branch first: `git branch -m chore/merge-upstream-YYYY-MM-DD`. Then run `git submodule update --init --recursive` inside it. Check `git status --short --branch` and `git merge-base --is-ancestor origin/main HEAD` |
 | Upstream-owned | `development-logs/*`, `prompt_readme*`, `src/tbc-video-export/*`, `AGENTS.md`. Kept byte-identical to upstream (take upstream's side verbatim, CRLF included): `.github/workflows/{build_linux_tools,build_macos_tools,build_windows_tools,release,tests,publish_cuda_plugin}.yml`, `ci/check_ci_contracts.py`, `ci/tests/*`, `ci/run_local_ci_parity.sh`, `ci/verify_linux_bundle.sh` (since 2026-11-17) |
-| Fork-only | `.claude/*`, `.gdh-version`, `scripts/gdh_version.py`, `ci/gdh/*`, `.github/workflows/self-hosted-*.yml`, `.github/workflows/gdh-release.yml`, `.github/actionlint.yaml`, `src/tbc-segments/*`. A conflict in one of these paths is a leak. (`src/tbc-export-metadata/` is shared: it exists upstream, and the fork only adds files to it) |
+| Fork-only | `.claude/*`, `.gdh-version`, `scripts/gdh_version.py`, `ci/gdh/*`, `.github/workflows/gdh-checks.yml`, `.github/workflows/gdh-release.yml`, `.github/workflows/actions.lock`, `.github/GDH_HOSTED_CI.md`, `src/tbc-segments/*`. A conflict in one of these paths is a leak. (`src/tbc-export-metadata/` is shared: it exists upstream, and the fork only adds files to it) |
 | Agent files | `.claude/` is hidden by `.git/info/exclude`, except this profile, which is tracked (#84). `.claude/CLAUDE.md` stays untracked in the main checkout and never goes into a PR. Mirror new upstream constraints into the main checkout's `.claude/CLAUDE.md`, and list them in the PR body |
 | PR | `/github:open-pr` (GitHub MCP `create_pull_request`, draft); the `github@gdh` plugin's hook appends the provenance footer. The repo has no kind labels, and past PRs carry none. Label each follow-on commit fork-only or upstream-bound in its message and in the PR body |
 
@@ -48,8 +48,8 @@ gdh-sync-preflight --base origin/main --target <ref> --upstream harrypm \
   --invariant 'src/tbc-analyse/tbcsource.cpp' --invariant 'src/tbc-analyse/mainwindow.cpp' \
   --invariant 'src/library/tbc/sqliteio*' \
   --fork-only '.claude/*' --fork-only '.gdh-version' --fork-only 'scripts/gdh_version.py' \
-  --fork-only 'ci/gdh/*' --fork-only '.github/workflows/self-hosted-*' \
-  --fork-only '.github/workflows/gdh-release.yml' --fork-only '.github/actionlint.yaml' \
+  --fork-only 'ci/gdh/*' --fork-only '.github/workflows/gdh-*' \
+  --fork-only '.github/workflows/actions.lock' --fork-only '.github/GDH_HOSTED_CI.md' \
   --fork-only 'src/tbc-segments/*'
 ```
 
@@ -85,6 +85,8 @@ takes the tag's SHA, and the message names the tag.
   the repository's settings, which no merge can touch. After the sync merges, run
   `gh workflow list --all -R GDH-Technologies/tbc-tools`: a workflow upstream added or renamed
   comes back `active`, so disable it (`gh workflow disable <name> -R GDH-Technologies/tbc-tools`).
+  The fork's `ci/gdh/check_ci.py` refuses a workflow file it does not know, so a file upstream
+  added or renamed also has to go into its `UPSTREAM_WORKFLOWS` list, in the sync PR.
   Upstream's `ci/check_ci_contracts.py` must still pass against the fork's tree.
 - **Agent constraints.** `.claude/CLAUDE.md` mirrors upstream's always and never rules.
   Keep the RF-sample-rate boundary rule.
@@ -117,25 +119,27 @@ from a relative path in a session whose working directory has moved.
 
 The version is `<UPSTREAM>-gdh-<MAJOR>.<MINOR>`; `<UPSTREAM>` is `vcpkg.json`'s version.
 Since 2026-11-17 releases happen on main, never in a PR (`.github/workflows/gdh-release.yml`
-has the whole process in its header). **The sync PR carries no bump**: guardrails refuse a PR
-that changes `.gdh-version`.
+has the whole process in its header, and `.github/GDH_HOSTED_CI.md` the rest). **The sync PR
+carries no bump**: the checks refuse a PR that changes `.gdh-version`.
 
 1. Merge the sync PR (a merge commit). `gdh-release.yml` sees shipped code changed and
-   `vcpkg.json`'s version moved, so it commits `.gdh-version` = `<UPSTREAM>-gdh-1.0`, tags it
-   `v<UPSTREAM>-gdh-1.0`, and deploys it to wm, the online Linux fleet, air0 and win0. If the
-   sync changes anything downstream callers use (binary names, CLI flags), those callers must be
-   deployed first. On 2026-09-25 #34 was only saved from breaking the toolkit because the
-   deploy's host probe crashed (#35).
+   `vcpkg.json`'s version moved. On GitHub's runners it builds, signs and verifies
+   `<UPSTREAM>-gdh-1.0`, then commits `.gdh-version`, tags the commit `v<UPSTREAM>-gdh-1.0`
+   and publishes the release (about 25 minutes). **It installs nothing.** Since 2026-12-31
+   (#96) no machine changes until the toolkit's pin is bumped to the new release and promoted
+   (`docs/runbooks/tool-pins.md` in digitization-toolkit), so a sync that changes what
+   downstream callers use (binary names, CLI flags) lands together with the toolkit's change,
+   in that pin's pull request.
 2. Check the result:
-   - the GDH release run's summary names the version, and
+   - the GDH release run's summary links the release, and
      `git rev-parse v<UPSTREAM>-gdh-1.0^{commit}` is its `chore(release)` commit;
-   - `tbc-chroma-decoder --version` on wm, air0 (over SSH, source
-     `/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh` first) and win0 (the deploy
-     summary). It prints `tbc-tools <version> - Branch: ... / Commit: ...`.
+   - `gh release verify v<UPSTREAM>-gdh-1.0 -R GDH-Technologies/tbc-tools` passes;
    - `gh workflow list --all -R GDH-Technologies/tbc-tools`: the six upstream workflows are
      still `disabled_manually`.
 
-A release with nothing new to ship (a rebuild): run GDH release by hand with `level` = minor.
+A release with nothing new to ship (a rebuild): run GDH release by hand on `main` with
+`level` = minor. macOS and Windows are not built, tested or released (#100): a sync cannot
+be checked on either.
 
 Never push a harrypm tag to `origin`.
 
