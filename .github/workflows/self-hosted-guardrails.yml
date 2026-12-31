@@ -28,9 +28,10 @@ concurrency:
 jobs:
   guardrails:
     name: CI guardrails
-    # wm-light: wm's second runner, for short jobs, so this never queues
-    # behind the PR's own build on `wm`.
-    runs-on: [self-hosted, Linux, X64, wm-light]
+    # wm-light: wm's runner for short jobs, so this never queues behind the
+    # PR's own build on wm-test. It needs nix on PATH, the nix daemon and a
+    # writable $HOME/.cache, and nothing of the operator's.
+    runs-on: [self-hosted, wm-light]
     timeout-minutes: 20
     # A forked PR must never execute on a workstation: this repository is
     # public.

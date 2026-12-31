@@ -15,6 +15,9 @@ name: "Self-hosted deploy"
 #   air0        `nix profile upgrade` from github: (builds and tests), smoke
 #   win0        build, test and package on win0-test, then install the zip
 #
+# probe, wm and Linux fleet run on wm's deploy runner (wm-deploy), which runs
+# as the operator: they use the operator's SSH keys, checkout and nix profile.
+#
 # Every host runs the same smoke test: ci/gdh/smoke_installed.sh.
 
 on:
@@ -44,8 +47,10 @@ concurrency:
 jobs:
   probe:
     name: Resolve the commit and probe hosts
-    # wm-light: wm's second runner, for short jobs.
-    runs-on: [self-hosted, Linux, X64, wm-light]
+    # wm-deploy: wm's deploy runner, the one that runs as the operator. The
+    # probe needs the per-host SSH keys, which wm's CI runners (wm-light,
+    # wm-test) do not have.
+    runs-on: [self-hosted, wm-deploy]
     timeout-minutes: 10
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
@@ -116,9 +121,11 @@ jobs:
   wm:
     name: Deploy to wm
     needs: probe
-    # wm-light, so the install never queues behind a PR build on `wm`. The
-    # build itself runs in wm's nix daemon, bounded by /etc/nix/nix.conf.
-    runs-on: [self-hosted, Linux, X64, wm-light]
+    # wm-deploy: this job moves main in the operator's checkout and upgrades
+    # the operator's nix profile, so it needs the runner that runs as the
+    # operator. The build itself runs in wm's nix daemon, bounded by
+    # /etc/nix/nix.conf.
+    runs-on: [self-hosted, wm-deploy]
     timeout-minutes: 90
     outputs:
       # The store path wm installed: the Linux fleet gets exactly this closure.
@@ -240,8 +247,9 @@ jobs:
     if: ${{ needs.probe.outputs.fleet_hosts != '' }}
     # Driven from wm over SSH, not from each host's own runner: wm holds the
     # closure and the per-host keys, and the capture servers' runners stay out
-    # of reach of this public repository.
-    runs-on: [self-hosted, Linux, X64, wm-light]
+    # of reach of this public repository. wm-deploy, because those keys are
+    # the operator's.
+    runs-on: [self-hosted, wm-deploy]
     timeout-minutes: 60
     env:
       SHA: ${{ needs.probe.outputs.sha }}
