@@ -20,7 +20,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = Path(".github/workflows")
 
-# The fork's workflows. Everything else in .github/workflows is upstream's, kept
+# The fork's self-hosted workflows. With HOSTED_WORKFLOWS below they are all of
+# the fork's own; everything else in .github/workflows is upstream's, kept
 # byte-identical to harrypm/tbc-tools and disabled in this repository's settings.
 FORK_WORKFLOWS = (
     "gdh-release.yml",
@@ -32,6 +33,20 @@ FORK_WORKFLOWS = (
 )
 PLATFORM_WORKFLOWS = ("self-hosted-linux.yml", "self-hosted-macos.yml", "self-hosted-windows.yml")
 RELEASE_WORKFLOW = "gdh-release.yml"
+
+# The fork's workflows that run on GitHub's own runners (issue #96, see
+# .github/GDH_HOSTED_CI.md): they build the release the fleet installs. They
+# are held to the opposite runner rule from the ones above, and to their own
+# secret and write rules.
+HOSTED_WORKFLOWS = ("gdh-checks.yml", "gdh-hosted-release.yml")
+HOSTED_RELEASE_WORKFLOW = "gdh-hosted-release.yml"
+RELEASE_ENVIRONMENT = "release"
+SIGNING_SECRET = "NIX_SIGNING_KEY"
+
+# The public half of the key a release is signed with. Machines trust it in
+# nix.conf, so a malformed or swapped file must not get through a PR unseen.
+SIGNING_PUBLIC_KEY = "ci/gdh/nix-signing-key.pub"
+SIGNING_PUBLIC_KEY_FORMAT = re.compile(r"gdh-tbc-tools-[0-9]+:[A-Za-z0-9+/]{43}=\n")
 
 # Scripts that run on air0, whose /bin/bash is 3.2. `bash -n` on wm runs bash
 # 5, which accepts all of these, so they are refused by name.
@@ -81,6 +96,85 @@ def has_trigger(text: str, event: str) -> bool:
     return re.search(rf"^  {re.escape(event)}:", text, re.MULTILINE) is not None
 
 
+def jobs(text: str) -> dict[str, str]:
+    """Each job's text, by its id. Reads the layout these workflows use: `jobs:`
+    at the left margin, job ids indented two spaces."""
+    _, _, body = text.partition("\njobs:\n")
+    found: dict[str, str] = {}
+    current = None
+    for line in body.splitlines(keepends=True):
+        match = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        if match:
+            current = match.group(1)
+            found[current] = ""
+        elif current is not None:
+            found[current] += line
+    return found
+
+
+def check_hosted(root: Path) -> list[str]:
+    """The rules for the workflows that run on GitHub's own runners."""
+    errors: list[str] = []
+    for name in HOSTED_WORKFLOWS:
+        path = root / WORKFLOWS / name
+        if not path.is_file():
+            errors.append(f"{name}: missing")
+            continue
+        text = path.read_text(encoding="utf-8")
+
+        # A pull request from a fork runs these. Nothing that would give its
+        # code this repository's token or secrets.
+        for event in ("pull_request_target", "workflow_run"):
+            if has_trigger(text, event):
+                errors.append(f"{name}: `{event}` trigger is forbidden")
+
+        # GitHub's runners only: a release is built where nobody of ours can
+        # have touched the machine, and the toolkit's pin checks for it
+        # (`gh attestation verify --deny-self-hosted-runners`).
+        for line in re.findall(r"^\s+runs-on:.*$", text, re.MULTILINE):
+            if "self-hosted" in line:
+                errors.append(f"{name}: self-hosted runner ({line.strip()})")
+
+        # One secret, the signing key, in the one job that may read it: the
+        # release workflow's job in the `release` environment, which only main
+        # and version tags may use.
+        secrets = set(re.findall(r"\$\{\{\s*secrets\.([A-Za-z0-9_]+)", text))
+        allowed = {SIGNING_SECRET} if name == HOSTED_RELEASE_WORKFLOW else set()
+        for secret in sorted(secrets - allowed):
+            errors.append(f"{name}: references the secret {secret}")
+        writes = re.findall(r"^\s+[a-z-]+:\s*write\s*$", text, re.MULTILINE)
+        if name != HOSTED_RELEASE_WORKFLOW and writes:
+            errors.append(
+                f"{name}: write permission ({writes[0].strip()}); only {HOSTED_RELEASE_WORKFLOW} may write"
+            )
+        if name == HOSTED_RELEASE_WORKFLOW:
+            # The key and the write token are each held by one job, in the
+            # `release` environment, and never by the same job: the job that
+            # can sign cannot publish, and the job that can publish cannot
+            # sign. (The jobs that run the built programs hold neither.)
+            for job, body in jobs(text).items():
+                has_key = re.search(r"\$\{\{\s*secrets\.", body) is not None
+                has_write = re.search(r"^\s+[a-z-]+:\s*write\s*$", body, re.MULTILINE) is not None
+                in_environment = re.search(
+                    rf"^    environment:\s*{RELEASE_ENVIRONMENT}\s*$", body, re.MULTILINE
+                ) is not None
+                if (has_key or has_write) and not in_environment:
+                    errors.append(f"{name}: job `{job}` must run in the `{RELEASE_ENVIRONMENT}` environment")
+                if has_key and has_write:
+                    errors.append(f"{name}: job `{job}` holds the signing key and write access")
+            # Started by hand only: a rehearsal on main, a release on a tag.
+            for event in ("push", "pull_request", "schedule"):
+                if has_trigger(text, event):
+                    errors.append(f"{name}: `{event}` trigger; a release is started by hand")
+
+    key = root / SIGNING_PUBLIC_KEY
+    if not key.is_file():
+        errors.append(f"{SIGNING_PUBLIC_KEY}: missing")
+    elif not SIGNING_PUBLIC_KEY_FORMAT.fullmatch(key.read_text(encoding="utf-8")):
+        errors.append(f"{SIGNING_PUBLIC_KEY}: not one line of gdh-tbc-tools-<n>:<base64 ed25519 public key>")
+    return errors
+
+
 def check(root: Path = ROOT) -> list[str]:
     errors: list[str] = []
     texts: dict[str, str] = {}
@@ -124,6 +218,8 @@ def check(root: Path = ROOT) -> list[str]:
             guards = text.count(FORK_PR_GUARD)
             if guards < jobs:
                 errors.append(f"{name}: {jobs} self-hosted job(s) but {guards} fork-PR guard(s)")
+
+    errors.extend(check_hosted(root))
 
     # One path list: what a PR is tested for is exactly what releases on merge.
     shipped = shipped_paths(root)
