@@ -28,6 +28,8 @@ class Tree:
         test.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         for rel in (
             *(f".github/workflows/{name}" for name in check_ci.FORK_WORKFLOWS),
+            *(f".github/workflows/{name}" for name in check_ci.HOSTED_WORKFLOWS),
+            check_ci.SIGNING_PUBLIC_KEY,
             "scripts/gdh_version.py",
             *(str(p.relative_to(REPO)) for p in (REPO / "ci/gdh").glob("*.sh")),
         ):
@@ -49,6 +51,8 @@ LINUX = ".github/workflows/self-hosted-linux.yml"
 RELEASE = ".github/workflows/gdh-release.yml"
 DEPLOY = ".github/workflows/self-hosted-deploy.yml"
 GUARDRAILS = ".github/workflows/self-hosted-guardrails.yml"
+CHECKS = ".github/workflows/gdh-checks.yml"
+HOSTED_RELEASE = ".github/workflows/gdh-hosted-release.yml"
 
 
 class TestCheckCi(unittest.TestCase):
@@ -128,6 +132,58 @@ class TestCheckCi(unittest.TestCase):
         tree = Tree(self)
         (tree.root / DEPLOY).unlink()
         self.assertOnly(tree.errors(), "missing")
+
+    # ── the hosted workflows ──────────────────────────────────────────────
+
+    def test_a_self_hosted_runner_in_a_hosted_workflow_is_refused(self):
+        tree = Tree(self)
+        tree.edit(CHECKS, "runs-on: ubuntu-24.04", "runs-on: [self-hosted, wm-test]")
+        self.assertOnly(tree.errors(), "self-hosted runner")
+
+    def test_pull_request_target_in_a_hosted_workflow_is_refused(self):
+        tree = Tree(self)
+        tree.edit(CHECKS, "  workflow_call:\n", "  workflow_call:\n  pull_request_target:\n")
+        self.assertOnly(tree.errors(), "pull_request_target")
+
+    def test_a_secret_in_the_hosted_checks_is_refused(self):
+        tree = Tree(self)
+        tree.edit(CHECKS, "GH_TOKEN: ${{ github.token }}", "GH_TOKEN: ${{ secrets.NIX_SIGNING_KEY }}")
+        self.assertOnly(tree.errors(), "references the secret NIX_SIGNING_KEY")
+
+    def test_a_second_secret_in_the_hosted_release_is_refused(self):
+        tree = Tree(self)
+        tree.edit(HOSTED_RELEASE, "GH_TOKEN: ${{ github.token }}", "GH_TOKEN: ${{ secrets.PAT }}")
+        self.assertOnly(tree.errors(), "references the secret PAT")
+
+    def test_write_permission_in_the_hosted_checks_is_refused(self):
+        tree = Tree(self)
+        tree.edit(CHECKS, "permissions:\n  contents: read", "permissions:\n  contents: write")
+        self.assertOnly(tree.errors(), "only gdh-hosted-release.yml may write")
+
+    def test_a_hosted_release_outside_the_release_environment_is_refused(self):
+        tree = Tree(self)
+        tree.edit(HOSTED_RELEASE, "    environment: release\n", "")
+        self.assertOnly(tree.errors(), "`release` environment")
+
+    def test_a_hosted_release_that_starts_by_itself_is_refused(self):
+        tree = Tree(self)
+        tree.edit(HOSTED_RELEASE, "  workflow_dispatch:\n", '  workflow_dispatch:\n  push:\n    tags: ["v*"]\n')
+        self.assertOnly(tree.errors(), "started by hand")
+
+    def test_a_missing_hosted_workflow_is_reported(self):
+        tree = Tree(self)
+        (tree.root / CHECKS).unlink()
+        self.assertOnly(tree.errors(), "gdh-checks.yml: missing")
+
+    def test_a_malformed_public_key_is_refused(self):
+        tree = Tree(self)
+        tree.edit(check_ci.SIGNING_PUBLIC_KEY, "gdh-tbc-tools-", "cache.nixos.org-")
+        self.assertOnly(tree.errors(), "nix-signing-key.pub")
+
+    def test_a_missing_public_key_is_reported(self):
+        tree = Tree(self)
+        (tree.root / check_ci.SIGNING_PUBLIC_KEY).unlink()
+        self.assertOnly(tree.errors(), "nix-signing-key.pub: missing")
 
 
 if __name__ == "__main__":
