@@ -19,7 +19,10 @@
 #    default). Paths already in the store are not fetched again.
 # 2. Unpack the tar, a small binary cache of our own paths, and copy them into
 #    the store. The daemon refuses a path that our key did not sign.
-# 3. Make <gc-root-link> a garbage-collection root pointing at the tbc-tools
+# 3. Refuse a store path whose bytes are not the released ones: another build
+#    of this version that was on the machine already (Nix never replaces a
+#    path it has).
+# 4. Make <gc-root-link> a garbage-collection root pointing at the tbc-tools
 #    store path, so the machine's nix never collects it. The programs are
 #    <gc-root-link>/bin/<name>.
 #
@@ -84,17 +87,24 @@ tar --extract --file "$CLOSURE" --directory "$work"
 echo "install_closure.sh: ${#ours[@]} paths from $(basename "$CLOSURE")"
 nix copy --no-recursive --from "file://$work" "${ours[@]}"
 
-mkdir -p "$(dirname "$LINK")"
-nix-store --realise "$root" --add-root "$LINK" > /dev/null
-
-# A path that was in the store before this ran is left as it was, even when it
-# is another build of the same source (a machine that built this version
-# itself). Say so: those are not the released bytes.
+# Nix never replaces a path that is already in the store, and the path is named
+# for the source, not for the bytes. So a machine where someone built this
+# version by hand keeps that build, and nothing above has changed it. The same
+# bytes are fine (a build of this source has matched the release every time it
+# was compared). Other bytes are not the release: stop before anything links to
+# them. Since the cut-over nothing of ours builds a released version outside
+# GitHub's runners, so this is somebody's hand build, for root to remove.
 released="$(read_manifest nar_hash)"
 installed="$(nix-store --query --hash "$root")"
 if [ "$installed" != "$released" ]; then
-  echo "install_closure.sh: warning: $root was already in the store as another build" >&2
-  echo "  (here $installed, released $released); Nix kept the one that was there" >&2
+  echo "install_closure.sh: $root was already in the store as another build" >&2
+  echo "  (here $installed, released $released), and Nix keeps the one that is there." >&2
+  echo "  As root, remove whatever still uses it (a nix profile entry, a gc root), then" >&2
+  echo "  \`nix-store --delete $root\`, and install again." >&2
+  exit 1
 fi
+
+mkdir -p "$(dirname "$LINK")"
+nix-store --realise "$root" --add-root "$LINK" > /dev/null
 
 echo "$root"

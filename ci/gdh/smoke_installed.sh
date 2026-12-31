@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # Smoke-test an installed tbc-tools build: smoke_installed.sh <store-path>
 #
-# The one check every host's install gets (self-hosted-deploy.yml): wm and air0
-# run it locally, the Linux fleet over `ssh <host> bash -s -- <store-path>`.
-# Bash 3.2 clean, for air0.
+# The check an install gets: test_install_closure.sh runs it on the closure a
+# pull request built and on the one a release is about to publish. It also runs
+# by hand on any machine, against any tbc-tools store path.
 #
 # It reads the binaries from the store path just installed, never from PATH:
-# a runner service's PATH need not include the nix profile, and that says
-# nothing about the install. PATH is only reported, as a warning.
+# PATH says nothing about the install. PATH is only reported, as a warning.
 set -euo pipefail
 
 STORE="${1:?usage: smoke_installed.sh <store-path>}"

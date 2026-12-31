@@ -3,6 +3,11 @@
 Status: not started. Written 2026-09-28 as a starting point for later planning. Everything
 here is a suggestion with its reasoning, not a decision.
 
+**Overtaken for this repo on 2026-12-31.** tbc-tools no longer runs any workflow on a GDH
+machine (issue #96, `.github/GDH_HOSTED_CI.md`). The tbc-tools table below describes
+workflows that are deleted; its pull requests now get `gdh-checks.yml` on GitHub's runners,
+unfiltered. The goal still stands for the other repositories.
+
 ## Goal
 
 A pull request that only touches documentation should finish its checks in seconds and

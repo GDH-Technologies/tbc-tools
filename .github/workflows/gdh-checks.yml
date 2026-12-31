@@ -2,27 +2,30 @@
 #
 # Every job here runs on GitHub's runners. This repo is public, so those minutes are free,
 # and a pull request from a fork gets a read-only token and no secrets: no same-repo guard
-# is needed, unlike the self-hosted-*.yml workflows. Never add a self-hosted runner to this
-# file (ci/gdh/check_ci.py refuses one).
+# is needed. Never add a self-hosted runner to this file (ci/gdh/check_ci.py refuses
+# anything but one of GitHub's own runner labels). These are the only checks a pull
+# request gets, so `pull_request` is never path-filtered.
 #
 # It builds what a release carries and then installs it the way a fleet machine does:
 #
-#   lint     -- actionlint and the action lockfile over our two hosted workflow files, then
-#               the guardrails self-hosted-guardrails.yml runs on wm
+#   lint     -- actionlint and the action lockfile over our two workflow files, then
+#               upstream's guardrails and the fork's own tests and checks
 #   build    -- `nix build .#`, which compiles tbc-tools and runs ctest inside the build
 #               (flake.nix: doCheck), then packs our own store paths into a binary cache
 #   install  -- on a fresh machine, as an untrusted nix user: the closure is refused until
 #               its key is trusted, then installed and its programs run
 #
-# gdh-hosted-release.yml calls this workflow and publishes exactly what it built, so a
-# release is never built by different steps than a pull request was checked with.
+# gdh-release.yml calls this workflow and publishes exactly what it built, so a release is
+# never built by different steps than a pull request was checked with. It passes two
+# inputs: the commit of main to build, and the version that release will have, which the
+# build job writes into .gdh-version first (the version commit is made after the build).
 #
 # The org allows only GitHub's own actions, so Nix comes from ci/gdh/install_nix.sh (the
 # official tarball, checksum pinned) and there is no Nix store cache: every run downloads
 # the build's dependencies from cache.nixos.org and compiles tbc-tools.
 #
 # After adding or changing a `uses:` line, run
-#   gh actions-lock .github/workflows/gdh-checks.yml .github/workflows/gdh-hosted-release.yml
+#   gh actions-lock .github/workflows/gdh-checks.yml .github/workflows/gdh-release.yml
 # and commit the workflow and .github/workflows/actions.lock together.
 name: Hosted checks (GDH fork)
 
@@ -30,15 +33,31 @@ on:
   pull_request:
     branches: [main]
   workflow_call:
+    inputs:
+      ref:
+        description: "The commit to check out (a release passes the commit of main it builds)"
+        required: false
+        default: ""
+        type: string
+      gdh_version:
+        description: "Write this version into .gdh-version before the build (a release passes its new version)"
+        required: false
+        default: ""
+        type: string
+    outputs:
+      tree:
+        description: "The git tree the build job built, .gdh-version included"
+        value: ${{ jobs.build.outputs.tree }}
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# One run per pull request; a new push replaces the run before it. A release (this file
-# called from gdh-hosted-release.yml) is never cancelled.
+# One run per pull request; a new push replaces the run before it. Every other run has a
+# group of its own: a release (this file called from gdh-release.yml) is never cancelled,
+# and never waits behind or replaces another run's build.
 concurrency:
-  group: gdh-checks-${{ github.workflow }}-${{ github.ref }}
+  group: gdh-checks-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
@@ -58,6 +77,8 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+          # Empty outside a release: the event's own commit.
+          ref: ${{ inputs.ref }}
           # The version tests resolve with `git describe`, and check-pr needs the base; a
           # shallow checkout would answer wrongly.
           fetch-depth: 0
@@ -77,11 +98,11 @@ jobs:
           echo "$RUNNER_TEMP/actionlint/bin" >> "$GITHUB_PATH"
 
       - name: actionlint
-        # Our two hosted files, with shellcheck over their scripts. The upstream guardrails
-        # below lint every workflow, upstream's included, with shellcheck off.
+        # Our two files, with shellcheck over their scripts. The upstream guardrails below
+        # lint every workflow, upstream's included, with shellcheck off.
         run: >-
           actionlint -color
-          .github/workflows/gdh-checks.yml .github/workflows/gdh-hosted-release.yml
+          .github/workflows/gdh-checks.yml .github/workflows/gdh-release.yml
 
       - name: Action lockfile
         # .github/workflows/actions.lock pins every action these two files use to one
@@ -92,7 +113,7 @@ jobs:
           set -euo pipefail
           gh extension install github/gh-actions-lock --pin v0.5.1
           gh actions-lock --verify --no-interactive \
-            .github/workflows/gdh-checks.yml .github/workflows/gdh-hosted-release.yml
+            .github/workflows/gdh-checks.yml .github/workflows/gdh-release.yml
 
       - name: Upstream guardrails
         run: bash ci/run_local_ci_parity.sh --guardrails-only
@@ -127,6 +148,8 @@ jobs:
     name: Build and test (x86_64-linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    outputs:
+      tree: ${{ steps.tree.outputs.tree }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
@@ -134,6 +157,7 @@ jobs:
         # comes from .gdh-version, its ezpwd from a flake input).
         with:
           persist-credentials: false
+          ref: ${{ inputs.ref }}
           fetch-depth: 1
           fetch-tags: false
           submodules: false
@@ -142,6 +166,29 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: bash ci/gdh/install_nix.sh
+
+      - name: Write the release's version
+        if: ${{ inputs.gdh_version != '' }}
+        env:
+          GDH_VERSION: ${{ inputs.gdh_version }}
+        # A release builds before its version commit exists. The Nix build reads the
+        # working tree, so this is the tree that commit will have.
+        run: |
+          set -euo pipefail
+          if [[ ! "$GDH_VERSION" =~ ^[0-9]+(\.[0-9]+)*-gdh-[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$GDH_VERSION' is not <upstream>-gdh-<major>.<minor>"
+            exit 1
+          fi
+          printf '%s\n' "$GDH_VERSION" > .gdh-version
+
+      - name: Record the tree that is built
+        id: tree
+        # The git tree of the checkout as it stands now. gdh-release.yml refuses to push a
+        # version commit whose tree is not this one.
+        run: |
+          set -euo pipefail
+          git add -- .gdh-version
+          echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
 
       - name: Build and test with Nix
         # ctest runs inside this build, serially, and a failing test fails the build.
@@ -178,6 +225,7 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.ref }}
           submodules: false
 
       - name: Install Nix
