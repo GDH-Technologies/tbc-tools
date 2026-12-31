@@ -4,6 +4,11 @@ Status: not started. Written 2026-09-28, after the test-runner series (#47, #48,
 #51, #52). Each section stands on its own. They are suggestions with their reasoning, not
 decisions.
 
+**Overtaken for this repo on 2026-12-31.** tbc-tools no longer runs any workflow on a GDH
+machine (issue #96, `.github/GDH_HOSTED_CI.md`): the test runners described below build
+nothing of tbc-tools, and macOS and Windows are not built or tested at all. What is said
+here about air0 itself still holds for the other repositories' jobs.
+
 ## Background: where CI stands
 
 - **Every platform's compile and ctest run on that box's dedicated test runner:**

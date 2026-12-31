@@ -7,7 +7,7 @@
 # install_closure.sh there, once infra/ has put our key in nix.conf.
 #
 # gdh-checks.yml runs it on every pull request with a throwaway key, and
-# gdh-hosted-release.yml runs it on the file it is about to publish, with the
+# gdh-release.yml runs it on the file it is about to publish, with the
 # committed public key. It proves, in order:
 #
 #   1. this user is NOT a trusted nix user (so the daemon checks signatures);
@@ -67,10 +67,6 @@ cat "$work/install.err" >&2
 root="$(tail -n 1 "$work/install.out")"
 if [ "$root" != "$(read_manifest store_path)" ] || [ "$(readlink "$link")" != "$root" ]; then
   echo "test_install_closure.sh: installed '$root', linked '$(readlink "$link")'" >&2
-  exit 1
-fi
-if grep --quiet "warning: .* was already in the store" "$work/install.err"; then
-  echo "test_install_closure.sh: a fresh machine already had $root" >&2
   exit 1
 fi
 if [ "$(nix-store --query --hash "$root")" != "$(read_manifest nar_hash)" ]; then

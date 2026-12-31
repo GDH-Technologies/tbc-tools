@@ -1,37 +1,65 @@
-name: "GDH release"
-
-# How GDH releases of tbc-tools work
-# ==================================
+# Release for GDH-Technologies/tbc-tools. Fork-only; see .github/GDH_HOSTED_CI.md.
 #
-# Merging a PR that changes shipped code IS a release. Nothing to do by hand:
+# Merging a pull request that changes shipped code IS a release. Nothing to do by hand,
+# and nothing runs on a GDH machine: every job here is on GitHub's runners.
 #
-#   1. A PR merges into main.
-#   2. This workflow works out the next version:
-#        - nothing under the shipped paths (`on.push.paths` below, the same
-#          list as SHIPPED_PATHS in scripts/gdh_version.py) changed since the
-#          last v*-gdh-* tag                      -> no release, no deploy
-#        - every unreleased PR is labelled `no-release` -> no release, no deploy
+#   1. A pull request merges into main.
+#   2. `plan` works out the next version (scripts/gdh_version.py):
+#        - nothing under the shipped paths (`on.push.paths` below, the same list as
+#          SHIPPED_PATHS in scripts/gdh_version.py) changed since the last v*-gdh-* tag
+#                                                          -> no release
+#        - every unreleased pull request is labelled `no-release`  -> no release
 #        - a commit marked breaking (`type!:` or a `BREAKING CHANGE:` trailer)
-#                                                  -> next major, e.g. 1.3 -> 2.0
-#        - upstream's version (vcpkg.json) moved   -> <upstream>-gdh-1.0
-#        - otherwise                               -> next minor, e.g. 1.3 -> 1.4
-#   3. It commits .gdh-version as `chore(release): <version>` (github-actions
-#      bot), tags that commit v<version>, and pushes both to main atomically.
-#   4. It deploys that commit to every GDH machine (self-hosted-deploy.yml).
+#                                                          -> next major, 1.3 -> 2.0
+#        - upstream's version (vcpkg.json) moved           -> <upstream>-gdh-1.0
+#        - otherwise                                       -> next minor, 1.3 -> 1.4
+#   3. `build` builds main with that version written into .gdh-version (gdh-checks.yml:
+#      lint, `nix build` with ctest, the packed closure, an install on a fresh machine).
+#   4. `sign` signs the closure with the release key; `verify` installs the signed file
+#      on a fresh machine that trusts only the committed public key.
+#   5. `publish` attests the files and creates a DRAFT release. Only then does it commit
+#      .gdh-version as `chore(release): <version>`, tag that commit v<version>, push both
+#      to main in one atomic push, and publish the draft.
 #
-# PRs never touch .gdh-version (the guardrails refuse it). The version a build
-# reports is exact on the release commit: Nix reads the committed file, CMake
-# and scripts/gdh_version.py read the tag.
+# This repo has immutable releases on: once published, the files and the tag cannot
+# change, and a tag name can never be used again. So everything that can fail happens
+# before the push in step 5, which is the first moment the tag exists.
 #
-# Two quick merges become one release: this always releases the latest main,
-# and runs one at a time.
+# The build comes before the commit it is the build of. That is sound because the Nix
+# build depends only on file content (flake.nix, tbcSrc: no commit id, no .git): the
+# working tree with the new .gdh-version gives the same store path as the commit made
+# later. `publish` refuses to push unless that commit's git tree is the tree `build` built.
 #
-# By hand (Actions -> GDH release -> Run workflow):
-#   level=auto       release whatever is pending (e.g. to retry a failed run)
-#   level=minor|major force a release even with nothing shipped (a rebuild)
+# Pull requests never touch .gdh-version (the checks refuse it). The fleet gets a release
+# through the toolkit's pin (digitization-toolkit, config/tools.toml), not from here.
 #
-# GDH tags never start upstream's release.yml (it is disabled on this fork, and
-# tags pushed with GITHUB_TOKEN start no workflows anyway).
+# By hand (Actions -> GDH release -> Run workflow, or `gh workflow run`), ALWAYS on main:
+#
+#   level=auto          release whatever is pending (after a failed run, say)
+#   level=minor|major   force a release even with nothing shipped (a rebuild)
+#   rehearsal=true      the whole path with a draft named rehearsal-<run id>: the version
+#                       commit and tag are made in the job only, the push is a dry run,
+#                       and the draft is deleted. Publishes nothing, leaves no tag
+#   tag=v<version>      retry: build and publish a tag that is on main but never got its
+#                       release (the publish call failed after the push)
+#
+# Who holds what. The built programs are run only by jobs that hold nothing: `build` and
+# `verify` have a read-only token and no environment, and so has `plan`. `sign` sees the
+# signing key and has a read-only token. `publish` is the only job with write access and
+# never sees the key. Neither of those two runs anything the build produced; `publish`
+# checks the files against the digests `sign` recorded. Both run in the `release`
+# environment, which only `main` may use: the key is reachable only through this file as
+# it is on main. A run is never started on a tag, so a tag pushed onto some other commit
+# gets nothing signed. `sign` and `publish` also prove, with plain git, that the commit
+# they check out is a commit of main before they run anything from it.
+#
+# The attest step must stay in this file, not in gdh-checks.yml: an attestation made inside
+# a called workflow is signed as that workflow, and `gh attestation verify -R <repo>` (what
+# the toolkit's bump_tool.py runs) would then need --signer-workflow.
+#
+# GDH tags never start upstream's release.yml (it is disabled on this fork, and a push
+# made with the job's own token starts no workflow anyway).
+name: GDH release
 
 on:
   push:
@@ -52,83 +80,150 @@ on:
         default: auto
         type: choice
         options: [auto, minor, major]
+      rehearsal:
+        description: "Rehearse: go down the whole path, publish nothing, leave no tag"
+        required: false
+        default: false
+        type: boolean
+      tag:
+        description: "Retry: a tag on main that has no release yet (v<version>)"
+        required: false
+        default: ""
+        type: string
 
-permissions:
-  contents: read
+permissions: {}
 
+# One release at a time, never cancelled halfway. Two quick merges become one release: a
+# waiting run always releases the latest main. Rehearsals and retries each get a group of
+# their own, so they can never take a waiting release's place in the queue.
 concurrency:
-  # One release at a time, never cancelled: a cancelled run could stop between
-  # the push and the deploy.
-  group: tbc-tools-gdh-release
+  group: >-
+    tbc-tools-gdh-release-${{
+      inputs.tag && format('retry-{0}', inputs.tag)
+      || inputs.rehearsal && format('rehearsal-{0}', github.run_id)
+      || 'main' }}
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  release:
-    name: Cut the release
-    # wm-light: wm's runner for short jobs. This job needs nothing of the
-    # operator's: it works in its own workspace with this job's token, and
-    # uses only git, gh, jq and python3.
-    runs-on: [self-hosted, wm-light]
+  # ===================================================================================
+  # Plan. Holds nothing: a read-only token, no environment.
+  # ===================================================================================
+  plan:
+    name: Plan the release
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      # Push the release commit and its tag to main. The only write token in
-      # this repository's workflows.
-      contents: write
+      contents: read
+      pull-requests: read
     outputs:
-      released: ${{ steps.release.outputs.released }}
-      sha: ${{ steps.release.outputs.sha }}
-      version: ${{ steps.release.outputs.version }}
+      go: ${{ steps.plan.outputs.go }}
+      mode: ${{ steps.plan.outputs.mode }}
+      version: ${{ steps.plan.outputs.version }}
+      level: ${{ steps.plan.outputs.level }}
+      release: ${{ steps.plan.outputs.release }}
+      stem: ${{ steps.plan.outputs.stem }}
+      commit: ${{ steps.plan.outputs.commit }}
+      source: ${{ steps.plan.outputs.source }}
     steps:
+      - name: Only from main
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::a release, a rehearsal and a retry all start on main, not on $GITHUB_REF"
+            exit 1
+          fi
+
       - name: Checkout main
-        # Pinned to a commit: this job holds a write token.
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
-          # Kept: gdh_version.py release --push pushes the release commit and
-          # tag with this job's token.
-          persist-credentials: true
-          # The latest main, not the pushed commit, and all of its history
-          # and tags: the release covers everything since the last tag.
+          persist-credentials: false
+          # The latest main, not the commit this run was started on, and all of its
+          # history and tags: a release covers everything since the last tag.
           ref: main
           fetch-depth: 0
           fetch-tags: true
           submodules: false
 
-      - name: Release
-        id: release
+      - name: Plan
+        id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
+          GH_REPO: ${{ github.repository }}
           LEVEL: ${{ inputs.level || 'auto' }}
+          REHEARSAL: ${{ inputs.rehearsal || false }}
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          # Three tries: if another merge lands between the fetch and the push,
-          # the atomic push is rejected and nothing reaches origin, so start
-          # again from the new main.
-          for attempt in 1 2 3; do
-            # The workspace persists between runs: a tag deleted or moved on
-            # the remote must not linger here.
-            git fetch --tags --prune --prune-tags --force origin
-            git checkout -q --detach origin/main
+          out() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
+          say() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          stop() { say "$1"; out go false; exit 0; }
+
+          # The commit of main every later job checks out.
+          commit="$(git rev-parse HEAD)"
+
+          if [ -n "$TAG" ]; then
+            mode=retry
+            if [[ ! "$TAG" =~ ^v[0-9]+(\.[0-9]+)*-gdh-[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::'$TAG' is not v<upstream>-gdh-<major>.<minor>"
+              exit 1
+            fi
+            if ! built_from="$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}")"; then
+              echo "::error::there is no tag $TAG"
+              exit 1
+            fi
+            # A release is a commit of main.
+            if ! git merge-base --is-ancestor "$built_from" "$commit"; then
+              echo "::error::$TAG ($built_from) is not a commit of main"
+              exit 1
+            fi
+            version="${TAG#v}"
+            committed="$(git show "$built_from:.gdh-version" | tr -d '\n')"
+            if [ "$committed" != "$version" ]; then
+              echo "::error::$TAG's .gdh-version says '$committed'"
+              exit 1
+            fi
+            if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || true)" = "false" ]; then
+              echo "::error::$TAG is already published; an immutable release cannot be replaced"
+              exit 1
+            fi
+            level=none
+            release="$TAG"
+            say "Retry: publishing \`$TAG\` (\`$built_from\`), which is on main and has no release."
+          else
+            mode=release
+            if [ "$REHEARSAL" = "true" ]; then mode=rehearsal; fi
 
             rc=0
             python3 scripts/gdh_version.py next --json --level "$LEVEL" > "$RUNNER_TEMP/plan.json" || rc=$?
-            python3 scripts/gdh_version.py next --level "$LEVEL" | tee -a "$GITHUB_STEP_SUMMARY" || true
+            {
+              echo '```'
+              python3 scripts/gdh_version.py next --level "$LEVEL" || true
+              echo '```'
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$rc" -eq 2 ] && [ "$mode" = rehearsal ]; then
+              # Nothing is pending: rehearse the release a forced minor would be.
+              say "Nothing is pending; rehearsing a forced \`minor\`."
+              LEVEL=minor
+              rc=0
+              python3 scripts/gdh_version.py next --json --level minor > "$RUNNER_TEMP/plan.json" || rc=$?
+            fi
             if [ "$rc" -eq 2 ]; then
-              echo "released=false" >> "$GITHUB_OUTPUT"
-              exit 0
+              stop "Nothing shipped changed since the last release: nothing released."
             fi
             [ "$rc" -eq 0 ] || exit "$rc"
 
-            # `no-release`: skip only when EVERY shipped commit came in through
-            # a PR carrying the label. A commit with no PR (a direct push)
+            # `no-release`: skip only when EVERY shipped commit came in through a pull
+            # request carrying the label. A commit with no pull request (a direct push)
             # always counts. Skipped commits still ship with the next release.
-            if [ "$LEVEL" = auto ]; then
+            if [ "$mode" = release ] && [ "$LEVEL" = auto ]; then
               wanted=false
               for sha in $(jq -r '.commits[].sha' "$RUNNER_TEMP/plan.json"); do
-                labels="$(gh api "repos/$REPO/commits/$sha/pulls" \
+                labels="$(gh api "repos/$GH_REPO/commits/$sha/pulls" \
                             --jq '[.[] | select(.merged_at != null)][0].labels // [] | map(.name) | join(",")')"
                 case ",$labels," in
                   *,no-release,*) ;;
@@ -136,33 +231,514 @@ jobs:
                 esac
               done
               if [ "$wanted" = false ]; then
-                echo "Every pending PR is labelled \`no-release\`: nothing released." | tee -a "$GITHUB_STEP_SUMMARY"
-                echo "released=false" >> "$GITHUB_OUTPUT"
-                exit 0
+                stop "Every pending pull request is labelled \`no-release\`: nothing released."
               fi
             fi
 
-            if python3 scripts/gdh_version.py release --level "$LEVEL" --push; then
-              {
-                echo "released=true"
-                echo "sha=$(git rev-parse HEAD)"
-                echo "version=$(tr -d '\n' < .gdh-version)"
-              } >> "$GITHUB_OUTPUT"
-              echo "Released **$(tr -d '\n' < .gdh-version)**." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
+            version="$(jq -r .version "$RUNNER_TEMP/plan.json")"
+            # The level `next` settled on (minor or major), so `publish` cuts this version.
+            level="$(jq -r .level "$RUNNER_TEMP/plan.json")"
+            if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)*-gdh-[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::the next version is '$version', not <upstream>-gdh-<major>.<minor>"
+              exit 1
             fi
-            echo "Push rejected (attempt $attempt); retrying from the new main."
-            sleep 5
-          done
-          echo "::error::Could not push the release after 3 attempts."
-          exit 1
+            # `next` counts from the last tag on main. A tag of this name that is somewhere
+            # else (on a branch) would make the push fail after the whole build.
+            if [ -n "$(git ls-remote origin "refs/tags/v$version")" ]; then
+              echo "::error::the tag v$version already exists and is not on main"
+              exit 1
+            fi
+            built_from="$commit"
+            if [ "$mode" = release ]; then
+              release="v$version"
+              say "Releasing **$version** from \`$commit\`."
+            else
+              release="rehearsal-$GITHUB_RUN_ID"
+              say "Rehearsing **$version** from \`$commit\`. Nothing is published and no tag is made."
+            fi
+          fi
 
-  deploy:
-    name: Deploy ${{ needs.release.outputs.version }}
-    needs: release
-    if: ${{ needs.release.outputs.released == 'true' }}
+          out go true
+          out mode "$mode"
+          out version "$version"
+          out level "$level"
+          out release "$release"
+          # The two files' names without their endings, as the toolkit's pin globs them.
+          out stem "tbc-tools-${version}-x86_64-linux"
+          out commit "$commit"
+          out source "$built_from"
+
+  # ===================================================================================
+  # Build. gdh-checks.yml, called as it is: a release is built by the steps a pull
+  # request was checked with.
+  # ===================================================================================
+  build:
+    name: Build and test
+    needs: plan
+    if: needs.plan.outputs.go == 'true'
     permissions:
       contents: read
-    uses: ./.github/workflows/self-hosted-deploy.yml
+    uses: ./.github/workflows/gdh-checks.yml
     with:
-      ref: ${{ needs.release.outputs.sha }}
+      # main as `plan` found it; in a retry, the tag's commit, which has its version.
+      ref: ${{ needs.plan.outputs.source }}
+      gdh_version: ${{ needs.plan.outputs.mode != 'retry' && needs.plan.outputs.version || '' }}
+
+  # ===================================================================================
+  # Sign. The only job that sees the key; it runs nothing the build produced.
+  # ===================================================================================
+  sign:
+    name: Sign the closure
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+    env:
+      COMMIT: ${{ needs.plan.outputs.commit }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      STEM: ${{ needs.plan.outputs.stem }}
+    outputs:
+      closure_sha256: ${{ steps.sign.outputs.closure_sha256 }}
+      manifest_sha256: ${{ steps.sign.outputs.manifest_sha256 }}
+    steps:
+      - name: Checkout
+        # The scripts and the committed public key, from main as `plan` found it (in a
+        # retry too: never from the tag). All of main's history, for the next step.
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.plan.outputs.commit }}
+          fetch-depth: 0
+          submodules: false
+
+      - name: The checked-out commit is a commit of main
+        # Plain git, before anything from the checkout runs beside the key.
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin main
+          if [ "$(git rev-parse HEAD)" != "$COMMIT" ] \
+             || ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+            echo "::error::$COMMIT is not a commit of main"
+            exit 1
+          fi
+
+      - name: Download the closure
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: closure-x86_64-linux
+          path: closure
+
+      - name: Check the files
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          # Exactly these two files, by the names the toolkit's pin globs for. A file more
+          # or less means gdh-checks.yml and this list have drifted apart.
+          all=(closure/*)
+          if [ "${#all[@]}" -ne 2 ] || [ ! -f "closure/$STEM.json" ] \
+             || [ ! -f "closure/$STEM.nixcache.unsigned.tar" ]; then
+            echo "::error::expected $STEM.json and $STEM.nixcache.unsigned.tar"
+            ls -l closure
+            exit 1
+          fi
+          built="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "closure/$STEM.json")"
+          if [ "$built" != "$VERSION" ]; then
+            echo "::error::the build is $built, the release is $VERSION"
+            exit 1
+          fi
+
+      - name: Install Nix
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash ci/gdh/install_nix.sh
+
+      - name: Sign with the release key
+        id: sign
+        env:
+          NIX_SIGNING_KEY: ${{ secrets.NIX_SIGNING_KEY }}
+        # The key is on disk for this step only. sign_closure.sh refuses a key that is not
+        # the other half of ci/gdh/nix-signing-key.pub, the one the machines trust.
+        run: |
+          set -euo pipefail
+          if [ -z "$NIX_SIGNING_KEY" ]; then
+            echo "::error::the release environment has no NIX_SIGNING_KEY secret"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/release-key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s' "$NIX_SIGNING_KEY" > "$key")
+          # Nothing started from here inherits it.
+          unset NIX_SIGNING_KEY
+          mkdir dist
+          bash ci/gdh/sign_closure.sh "closure/$STEM.nixcache.unsigned.tar" "closure/$STEM.json" \
+            "$key" "dist/$STEM.nixcache.tar" ci/gdh/nix-signing-key.pub
+          cp "closure/$STEM.json" "dist/$STEM.json"
+          {
+            echo "closure_sha256=$(sha256sum "dist/$STEM.nixcache.tar" | cut -d' ' -f1)"
+            echo "manifest_sha256=$(sha256sum "dist/$STEM.json" | cut -d' ' -f1)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload the signed closure
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-x86_64-linux
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # ===================================================================================
+  # Verify. Runs the built programs, so it holds nothing: no environment, no key, a
+  # read-only token.
+  # ===================================================================================
+  verify:
+    name: Install the signed closure
+    needs: [plan, sign]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.plan.outputs.commit }}
+          submodules: false
+
+      - name: Install Nix
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash ci/gdh/install_nix.sh
+
+      - name: Download the signed closure
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-x86_64-linux
+          path: dist
+
+      - name: Install it as a machine does
+        env:
+          STEM: ${{ needs.plan.outputs.stem }}
+        # A fresh machine that trusts only the committed public key.
+        run: >-
+          bash ci/gdh/test_install_closure.sh
+          "dist/$STEM.json" "dist/$STEM.nixcache.tar" ci/gdh/nix-signing-key.pub
+
+  # ===================================================================================
+  # Publish. The only job with write access; it runs nothing the build produced.
+  # ===================================================================================
+  publish:
+    name: ${{ needs.plan.outputs.mode == 'rehearsal' && 'Rehearse' || 'Publish' }}
+    needs: [plan, build, sign, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      # The version commit, its tag and the release.
+      contents: write
+      id-token: write
+      attestations: write
+      # To start the next run when main moved under this one (see "Push").
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      MODE: ${{ needs.plan.outputs.mode }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      LEVEL: ${{ needs.plan.outputs.level }}
+      RELEASE: ${{ needs.plan.outputs.release }}
+      STEM: ${{ needs.plan.outputs.stem }}
+      COMMIT: ${{ needs.plan.outputs.commit }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          # Kept: the push of the version commit and its tag uses this job's token.
+          persist-credentials: true
+          # main as `plan` found it, with all of its history and tags: gdh_version.py
+          # counts from the last tag.
+          ref: ${{ needs.plan.outputs.commit }}
+          fetch-depth: 0
+          fetch-tags: true
+          submodules: false
+
+      - name: The checked-out commit is a commit of main
+        # Plain git, before anything from the checkout runs beside the write token.
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin main
+          if [ "$(git rev-parse HEAD)" != "$COMMIT" ] \
+             || ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+            echo "::error::$COMMIT is not a commit of main"
+            exit 1
+          fi
+
+      - name: Download the signed closure
+        # Outside the checkout: gdh_version.py refuses to release from a dirty tree.
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-x86_64-linux
+          path: ${{ runner.temp }}/dist
+
+      - name: Check the files are the ones that were signed
+        env:
+          CLOSURE_SHA256: ${{ needs.sign.outputs.closure_sha256 }}
+          MANIFEST_SHA256: ${{ needs.sign.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cd "$RUNNER_TEMP/dist"
+          all=(*)
+          if [ "${#all[@]}" -ne 2 ]; then
+            echo "::error::expected two files, found ${#all[@]}"
+            ls -l
+            exit 1
+          fi
+          {
+            echo "$CLOSURE_SHA256  $STEM.nixcache.tar"
+            echo "$MANIFEST_SHA256  $STEM.json"
+          } | sha256sum --check --strict -
+
+      - name: Write SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/dist"
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest the files
+        # One build provenance attestation over all three files, SHA256SUMS included.
+        uses: actions/attest@v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/dist/*
+
+      - name: Make the version commit and tag (in this job only)
+        if: needs.plan.outputs.mode != 'retry'
+        env:
+          BUILT_TREE: ${{ needs.build.outputs.tree }}
+        # Nothing is pushed here. The commit must be the one the build was the build of:
+        # the planned version, on the planned commit, with the git tree `build` built.
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          python3 scripts/gdh_version.py release --level "$LEVEL"
+
+          made="$(tr -d '\n' < .gdh-version)"
+          if [ "$made" != "$VERSION" ]; then
+            echo "::error::gdh_version.py cut $made, the plan was $VERSION"
+            exit 1
+          fi
+          if [ "$(git rev-parse HEAD^)" != "$COMMIT" ]; then
+            echo "::error::the version commit is not on $COMMIT"
+            exit 1
+          fi
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          if [ -z "$BUILT_TREE" ] || [ "$tree" != "$BUILT_TREE" ]; then
+            echo "::error::the version commit's tree is $tree, the build built '${BUILT_TREE}'"
+            exit 1
+          fi
+          echo "Version commit $(git rev-parse HEAD), tree $tree: the tree that was built."
+
+      - name: Create the draft release
+        run: |
+          set -euo pipefail
+
+          # A draft left by a failed run of this name is replaced. Anything published is
+          # final: stop.
+          if state="$(gh release view "$RELEASE" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$state" != "true" ]; then
+              echo "::error::$RELEASE is already published; an immutable release cannot be replaced"
+              exit 1
+            fi
+            echo "Replacing the draft an earlier run left for $RELEASE"
+            gh release delete "$RELEASE" --yes
+          fi
+
+          {
+            echo "tbc-tools \`$VERSION\`, built on GitHub's runners."
+            echo
+            echo "For Linux x86_64, as a signed Nix closure. The fleet installs it through the"
+            echo "toolkit's pin, not by hand."
+            echo
+            echo "- \`$STEM.nixcache.tar\`: a Nix binary cache holding tbc-tools and the paths"
+            echo "  cache.nixos.org does not serve, each signed with \`$(cut -d: -f1 ci/gdh/nix-signing-key.pub)\`."
+            echo "- \`$STEM.json\`: the manifest. It names the store path, the programs, and the"
+            echo "  rest of the closure, which comes from cache.nixos.org."
+            echo
+            echo "A machine whose \`nix.conf\` trusts the key installs it with"
+            echo "\`ci/gdh/install_closure.sh\` from this repository:"
+            echo
+            echo '```text'
+            echo "extra-trusted-public-keys = $(tr -d '[:space:]' < ci/gdh/nix-signing-key.pub)"
+            echo '```'
+            echo
+            echo "Check a downloaded file:"
+            echo
+            echo '```bash'
+            echo "gh release verify-asset $RELEASE <file> -R $GITHUB_REPOSITORY"
+            echo "gh attestation verify <file> -R $GITHUB_REPOSITORY --deny-self-hosted-runners"
+            echo '```'
+          } > "$RUNNER_TEMP/notes.md"
+
+          args=(--draft --title "tbc-tools $VERSION" --notes-file "$RUNNER_TEMP/notes.md")
+          if [ "$MODE" = "retry" ]; then
+            # The tag is there already; never let gh create one.
+            args+=(--verify-tag)
+          else
+            # A draft makes no tag. The tag does not exist yet (release) or never will
+            # (rehearsal); "Publish" names the version commit once it is pushed.
+            args+=(--target "$COMMIT")
+          fi
+          gh release create "$RELEASE" "${args[@]}" "$RUNNER_TEMP"/dist/*
+
+      - name: Check the draft
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/dist"
+
+          # GitHub rewrites some characters in an uploaded file's name. A renamed file
+          # would not match the pin's glob, so compare before publishing.
+          diff <(printf '%s\n' * | LC_ALL=C sort) \
+               <(gh release view "$RELEASE" --json assets --jq '.assets[].name' | LC_ALL=C sort) \
+            || { echo "::error::the draft's file names differ from the built ones"; exit 1; }
+
+          # What the toolkit's bump_tool.py runs on each file before it pins a release.
+          for file in *; do
+            for attempt in 1 2 3 4 5; do
+              if gh attestation verify "$file" -R "$GITHUB_REPOSITORY" --deny-self-hosted-runners; then
+                continue 2
+              fi
+              echo "attestation for $file not visible yet (attempt $attempt); waiting"
+              sleep 10
+            done
+            echo "::error::no valid attestation for $file"
+            exit 1
+          done
+
+      - name: Rehearse the push
+        if: needs.plan.outputs.mode == 'rehearsal'
+        # Talks to GitHub and sends nothing: it fails when main has moved, as the real
+        # push would, but it cannot show that the real push is allowed.
+        run: git push --dry-run --atomic origin "HEAD:refs/heads/main" "refs/tags/v$VERSION"
+
+      - name: Push the version commit and the tag
+        if: needs.plan.outputs.mode == 'release'
+        env:
+          REQUESTED_LEVEL: ${{ inputs.level || 'auto' }}
+        # The first moment the tag exists. Both or neither: a version commit without its
+        # tag, or a tag whose commit is not on main, must never be left behind.
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          if ! git push --atomic origin "HEAD:refs/heads/main" "refs/tags/$tag"; then
+            now="$(git ls-remote origin refs/heads/main | cut -f1)"
+            if [ -n "$now" ] && [ "$now" != "$COMMIT" ]; then
+              # Another merge landed while this run built. Nothing reached origin. The
+              # build was of the old main, so start again from the new one. Only when
+              # main really moved: a push refused for any other reason must not loop.
+              echo "::error::main moved from $COMMIT to $now during this run; nothing was tagged. Starting a new run on the new main."
+              gh workflow run gdh-release.yml --ref main -f level="$REQUESTED_LEVEL"
+            else
+              echo "::error::the push of the version commit and $tag was refused, and main has not moved"
+            fi
+            exit 1
+          fi
+          if [ "$(git ls-remote origin "refs/tags/$tag^{}" | cut -f1)" != "$(git rev-parse HEAD)" ]; then
+            echo "::error::$tag on origin is not the version commit"
+            exit 1
+          fi
+          echo "Pushed the version commit $(git rev-parse HEAD) to main, and $tag."
+
+      - name: Publish
+        if: needs.plan.outputs.mode != 'rehearsal'
+        env:
+          BUILT_FROM: ${{ needs.plan.outputs.source }}
+        # From here the release is immutable.
+        run: |
+          set -euo pipefail
+          # The tag must name the commit this run is the build of: the version commit
+          # just pushed, or in a retry the tag's commit as `plan` checked it.
+          expected="$(git rev-parse HEAD)"
+          if [ "$MODE" = "retry" ]; then expected="$BUILT_FROM"; fi
+          tagged="$(git ls-remote origin "refs/tags/$RELEASE^{}" | cut -f1)"
+          if [ "$tagged" != "$expected" ]; then
+            echo "::error::$RELEASE on origin is '$tagged', not $expected"
+            exit 1
+          fi
+          gh release edit "$RELEASE" --draft=false --latest --target "$tagged"
+
+      - name: Verify the published release
+        if: needs.plan.outputs.mode != 'rehearsal'
+        # The release attestation is written at publish. A failure here cannot undo the
+        # release; it says the release is not one the toolkit can pin.
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5 6; do
+            if gh release verify "$RELEASE"; then
+              break
+            fi
+            if [ "$attempt" -eq 6 ]; then
+              echo "::error::gh release verify $RELEASE did not pass"
+              exit 1
+            fi
+            echo "release attestation not visible yet (attempt $attempt); waiting"
+            sleep 10
+          done
+          for file in "$RUNNER_TEMP"/dist/*; do
+            gh release verify-asset "$RELEASE" "$file"
+          done
+
+      - name: Delete a draft that was not published
+        if: always()
+        # A rehearsal's draft, and the draft of a run that failed. A published release is
+        # not a draft and is never touched.
+        run: |
+          set -euo pipefail
+          if [ "$(gh release view "$RELEASE" --json isDraft --jq .isDraft 2>/dev/null || true)" = "true" ]; then
+            gh release delete "$RELEASE" --yes
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          set -euo pipefail
+          published="$(gh release view "$RELEASE" --json isDraft --jq .isDraft 2>/dev/null || true)"
+          {
+            if [ "$MODE" = "rehearsal" ]; then
+              echo "### Rehearsal of \`$VERSION\`"
+              echo
+              echo "Nothing was published and no tag was made."
+            elif [ "$published" = "false" ]; then
+              echo "### Release \`$RELEASE\`"
+              echo
+              echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$RELEASE"
+            else
+              echo "### \`$RELEASE\` was not published"
+              if [ -n "$(git ls-remote origin "refs/tags/$RELEASE" 2>/dev/null || true)" ]; then
+                echo
+                echo "The tag exists. Retry it from main:"
+                echo
+                echo '```bash'
+                echo "gh workflow run gdh-release.yml -R $GITHUB_REPOSITORY --ref main -f tag=$RELEASE"
+                echo '```'
+              else
+                echo
+                echo "No tag was made."
+              fi
+            fi
+            echo
+            echo "- result: \`${{ job.status }}\`"
+            if [ -f "$RUNNER_TEMP/dist/SHA256SUMS" ]; then
+              echo
+              echo '```'
+              cat "$RUNNER_TEMP/dist/SHA256SUMS"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
