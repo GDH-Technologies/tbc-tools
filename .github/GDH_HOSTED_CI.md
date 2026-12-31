@@ -83,11 +83,13 @@ extra-trusted-public-keys = gdh-tbc-tools-1:/P8tqT/yg0Lk3ActD0vQkKH2abqdAsT1D9vJ
 
 Things to know:
 
-- **A store path that is already there is kept.** Nix never replaces a valid path. A
-  machine that built this version itself (wm, and every machine the self-hosted deploy
-  copied wm's build to) keeps that build under the same store path, because the store path
-  is named for the inputs, not for the bytes. `install_closure.sh` then prints a warning
-  with both hashes. This ends with the cut-over, when nothing builds locally any more.
+- **A store path that is already there is kept.** Nix never replaces a valid path, and the
+  store path is named for the inputs, not for the bytes. A machine that built this version
+  itself (wm, and every machine the self-hosted deploy copied wm's build to) keeps that
+  build, without our signature. If its bytes differ from the release's,
+  `install_closure.sh` prints a warning with both hashes. For 3.3.4-gdh-1.3 they did not
+  differ: GitHub's build and wm's had the same NAR hash for all 15 paths (2026-12-31). This
+  ends with the cut-over, when nothing builds locally any more.
 - **The install needs cache.nixos.org** for the paths the tar leaves out, the first time a
   machine sees them.
 - `tbc-video-export` is a script that runs on the machine's own Python (3.10 or newer), as
@@ -115,16 +117,18 @@ Things that are easy to break:
   `install_nix.sh`; to change its version, change the version and the checksum there
   together.
 - **There is no Nix store cache**, so every run downloads the build's dependencies from
-  cache.nixos.org and compiles tbc-tools.
+  cache.nixos.org and compiles tbc-tools. The first run took 19.5 minutes to build, of
+  which ctest was 11.7 (77 tests, serial), and under a minute to install.
 - **Nix will not write a path into a binary cache unless everything it references is in
   that cache too.** `make_closure.sh` therefore copies the whole closure and then deletes
   the nixpkgs paths from the folder. Reading from a cache has no such rule.
 - **"Ours" means "cache.nixos.org did not sign it"** (`nix path-info --sigs`). A nixpkgs
   path that the cache could not serve and the runner had to build is packed too, which is
   what a machine needs.
-- **The tar is the same bytes for the same content** (sorted names, no times, no owners).
-  Signing changes only the `.narinfo` files; `sign_closure.sh` checks the NAR files stay
-  the same.
+- **The tar has sorted names, no times and no owners**, so packing the same build twice on
+  one machine gives the same file. Two machines give different files for the same NARs
+  (the zstd output differs), so compare NAR hashes, not tars. Signing changes only the
+  `.narinfo` files; `sign_closure.sh` checks the NAR files stay the same.
 - **Nothing under `ci/` or `.github/` is part of the Nix source** (`flake.nix`, `tbcSrc`).
   A change to these files alone builds the same store path as the commit before it, and
   cuts no release.
@@ -242,6 +246,7 @@ nix store verify --store file://<folder> --sigs-needed 1 --trusted-public-keys "
 - The install test runs on Ubuntu with Python 3.12, not on Fedora 45 with Python 3.15.
 - `tbc-analyse` is only started with `--version` on an offscreen display; no window is
   ever opened.
-- The hosted build is not compared with wm's build of the same store path.
+- No job compares the hosted build with wm's build of the same store path. It was done by
+  hand once (see "A store path that is already there is kept").
 - The checks are not required on `main`, and Dependabot does not update `actions.lock` or
   the Nix pin in `install_nix.sh`.
