@@ -65,8 +65,10 @@ concurrency:
 jobs:
   release:
     name: Cut the release
-    # wm-light: wm's second runner, for short jobs.
-    runs-on: [self-hosted, Linux, X64, wm-light]
+    # wm-light: wm's runner for short jobs. This job needs nothing of the
+    # operator's: it works in its own workspace with this job's token, and
+    # uses only git, gh, jq and python3.
+    runs-on: [self-hosted, wm-light]
     timeout-minutes: 10
     permissions:
       # Push the release commit and its tag to main. The only write token in
