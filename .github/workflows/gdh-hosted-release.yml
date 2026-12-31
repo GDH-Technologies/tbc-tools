@@ -16,16 +16,23 @@
 #
 #   build    -- gdh-checks.yml, called as it is: lint, `nix build` with ctest, the packed
 #               closure, and an install of it on a fresh machine
-#   release  -- sign with the release key, install the signed file once more, SHA256SUMS,
-#               a build attestation, a DRAFT release, checks on the draft, then publish
+#   sign     -- checks the tag, the version and the files, then signs the closure with
+#               the release key
+#   verify   -- installs the SIGNED closure on a fresh machine that trusts only the
+#               committed public key, and runs its programs
+#   publish  -- SHA256SUMS, a build attestation, a DRAFT release, checks on the draft,
+#               then publish
+#
+# Who holds what. The built programs are run only by jobs that hold nothing: `build` and
+# `verify` have a read-only token and no environment. `sign` sees the signing key and has
+# a read-only token. `publish` is the only job with write access and never sees the key.
+# Neither of those two runs anything the build produced; `publish` checks the files
+# against the digests `sign` recorded. Both run in the `release` environment, which only
+# `main` and tags matching v*-gdh-* may use.
 #
 # This repo has immutable releases on: once published, the files and the tag cannot
 # change, and a tag name can never be used again. Everything that can fail therefore
 # happens while the release is still a draft.
-#
-# The `release` job is the only one with write access and the only one that sees the
-# signing key. It runs in the `release` environment, which only `main` and tags matching
-# v*-gdh-* may use.
 #
 # The attest step must stay in this file, not in gdh-checks.yml: an attestation made inside
 # a called workflow is signed as that workflow, and `gh attestation verify -R <repo>` (what
@@ -53,26 +60,32 @@ jobs:
       contents: read
     uses: ./.github/workflows/gdh-checks.yml
 
-  release:
-    name: ${{ github.ref_type == 'tag' && 'Publish' || 'Rehearse' }}
+  # ===================================================================================
+  # Sign. The only job that sees the key; it runs nothing the build produced.
+  # ===================================================================================
+  sign:
+    name: Sign the closure
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     environment: release
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
+      contents: read
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      mode: ${{ steps.plan.outputs.mode }}
+      version: ${{ steps.plan.outputs.version }}
+      base: ${{ steps.plan.outputs.base }}
+      closure_sha256: ${{ steps.sign.outputs.closure_sha256 }}
+      manifest_sha256: ${{ steps.sign.outputs.manifest_sha256 }}
     steps:
       - name: Checkout
         # The scripts, the committed public key and .gdh-version, at the commit that was
-        # built.
+        # built. All of main's history too: a release must be a commit of main.
         uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
           submodules: false
 
       - name: Download the closure
@@ -97,6 +110,14 @@ jobs:
             # The tag names the commit this run builds, so its .gdh-version must agree.
             if [ "$GITHUB_REF_NAME" != "v$version" ]; then
               echo "::error::tag $GITHUB_REF_NAME does not match .gdh-version ($version)"
+              exit 1
+            fi
+            # A release is a commit of main. This catches a tag put on a branch by
+            # mistake; a tag on a commit that removed this check would get past it, so who
+            # may create v*-gdh-* tags is the real limit (.github/GDH_HOSTED_CI.md).
+            git fetch --quiet origin main
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+              echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not a commit of main"
               exit 1
             fi
             release="$GITHUB_REF_NAME"
@@ -139,6 +160,7 @@ jobs:
         run: bash ci/gdh/install_nix.sh
 
       - name: Sign with the release key
+        id: sign
         env:
           BASE: ${{ steps.plan.outputs.base }}
           NIX_SIGNING_KEY: ${{ secrets.NIX_SIGNING_KEY }}
@@ -153,18 +175,112 @@ jobs:
           key="$RUNNER_TEMP/release-key"
           trap 'rm -f "$key"' EXIT
           (umask 077; printf '%s' "$NIX_SIGNING_KEY" > "$key")
+          # Nothing started from here inherits it.
+          unset NIX_SIGNING_KEY
           mkdir dist
           bash ci/gdh/sign_closure.sh "closure/$BASE.nixcache.unsigned.tar" "closure/$BASE.json" \
             "$key" "dist/$BASE.nixcache.tar" ci/gdh/nix-signing-key.pub
           cp "closure/$BASE.json" "dist/$BASE.json"
+          {
+            echo "closure_sha256=$(sha256sum "dist/$BASE.nixcache.tar" | cut -d' ' -f1)"
+            echo "manifest_sha256=$(sha256sum "dist/$BASE.json" | cut -d' ' -f1)"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Install the signed closure as a machine does
+      - name: Upload the signed closure
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-x86_64-linux
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # ===================================================================================
+  # Verify. Runs the built programs, so it holds nothing: no environment, no key, a
+  # read-only token.
+  # ===================================================================================
+  verify:
+    name: Install the signed closure
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Install Nix
         env:
-          BASE: ${{ steps.plan.outputs.base }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash ci/gdh/install_nix.sh
+
+      - name: Download the signed closure
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-x86_64-linux
+          path: dist
+
+      - name: Install it as a machine does
+        env:
+          BASE: ${{ needs.sign.outputs.base }}
         # A fresh machine that trusts only the committed public key.
         run: >-
           bash ci/gdh/test_install_closure.sh
           "dist/$BASE.json" "dist/$BASE.nixcache.tar" ci/gdh/nix-signing-key.pub
+
+  # ===================================================================================
+  # Publish. The only job with write access; it runs nothing the build produced.
+  # ===================================================================================
+  publish:
+    name: ${{ github.ref_type == 'tag' && 'Publish' || 'Rehearse' }}
+    needs: [sign, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      RELEASE: ${{ needs.sign.outputs.release }}
+      MODE: ${{ needs.sign.outputs.mode }}
+      VERSION: ${{ needs.sign.outputs.version }}
+      BASE: ${{ needs.sign.outputs.base }}
+    steps:
+      - name: Checkout
+        # For the public key the release notes quote.
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Download the signed closure
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-x86_64-linux
+          path: dist
+
+      - name: Check the files are the ones that were signed
+        env:
+          CLOSURE_SHA256: ${{ needs.sign.outputs.closure_sha256 }}
+          MANIFEST_SHA256: ${{ needs.sign.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          all=(dist/*)
+          if [ "${#all[@]}" -ne 2 ]; then
+            echo "::error::expected two files, found ${#all[@]}"
+            ls -l dist
+            exit 1
+          fi
+          {
+            echo "$CLOSURE_SHA256  dist/$BASE.nixcache.tar"
+            echo "$MANIFEST_SHA256  dist/$BASE.json"
+          } | sha256sum --check --strict -
 
       - name: Write SHA256SUMS
         run: |
@@ -182,10 +298,8 @@ jobs:
 
       - name: Create the draft release
         env:
-          RELEASE: ${{ steps.plan.outputs.release }}
-          MODE: ${{ steps.plan.outputs.mode }}
-          VERSION: ${{ steps.plan.outputs.version }}
-          BASE: ${{ steps.plan.outputs.base }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
 
@@ -237,7 +351,8 @@ jobs:
 
       - name: Check the draft
         env:
-          RELEASE: ${{ steps.plan.outputs.release }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
 
@@ -261,16 +376,18 @@ jobs:
           done
 
       - name: Publish
-        if: steps.plan.outputs.mode == 'publish'
+        if: needs.sign.outputs.mode == 'publish'
         env:
-          RELEASE: ${{ steps.plan.outputs.release }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         # From here the release is immutable.
         run: gh release edit "$RELEASE" --draft=false --latest
 
       - name: Verify the published release
-        if: steps.plan.outputs.mode == 'publish'
+        if: needs.sign.outputs.mode == 'publish'
         env:
-          RELEASE: ${{ steps.plan.outputs.release }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         # The release attestation is written at publish. A failure here cannot undo the
         # release; it says the release is not one the toolkit can pin.
         run: |
@@ -291,16 +408,14 @@ jobs:
           done
 
       - name: Delete the rehearsal draft
-        if: always() && steps.plan.outputs.mode == 'rehearsal'
+        if: always() && needs.sign.outputs.mode == 'rehearsal'
         env:
-          RELEASE: ${{ steps.plan.outputs.release }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: gh release delete "$RELEASE" --yes || true
 
       - name: Summary
         if: always()
-        env:
-          RELEASE: ${{ steps.plan.outputs.release }}
-          MODE: ${{ steps.plan.outputs.mode }}
         run: |
           set -euo pipefail
           {

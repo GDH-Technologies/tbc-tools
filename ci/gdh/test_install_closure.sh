@@ -33,7 +33,8 @@ read_manifest() {
   python3 -c '
 import json, sys
 value = json.load(open(sys.argv[1]))[sys.argv[2]]
-print("\n".join(value) if isinstance(value, list) else value)' "$MANIFEST" "$1"
+for item in value if isinstance(value, list) else [value]:
+    print(item)' "$MANIFEST" "$1"
 }
 
 echo "== 1. an untrusted nix user"

@@ -61,7 +61,10 @@ nix from GitHub until there is a macOS file.
 ## How a machine installs one
 
 `ci/gdh/install_closure.sh <manifest> <closure tar> <gc-root link>`, as an ordinary user
-through the nix daemon. No root, and no `trusted-users` entry:
+through the nix daemon. No root, and no `trusted-users` entry. **Check both files against
+the release first** (the toolkit pins their SHA-256): the daemon checks our signature on
+every path from the tar, but it cannot tell a forged manifest from a real one. The script
+only refuses a manifest whose entries are not store paths.
 
 1. `nix build --no-link` the manifest's `substituted_paths`. They come from
    cache.nixos.org, whose key Nix trusts by default. Paths the machine already has are not
@@ -140,13 +143,34 @@ is deleted. So everything that can fail happens while the release is a draft:
 
 1. `build`: `gdh-checks.yml`, called as it is. A release is built by the steps a pull
    request was checked with.
-2. `release`, in the `release` environment (only `main` and tags `v*-gdh-*` may use it):
-   checks that the tag, `.gdh-version` and the build agree; signs the closure with the
-   release key; runs the install test again on the signed file, trusting only the committed
-   public key; writes `SHA256SUMS`; attests the three files; creates a **draft** release;
-   compares the draft's file names with the built ones and runs
-   `gh attestation verify --deny-self-hosted-runners` on each; **publishes**; then runs
-   `gh release verify` and `gh release verify-asset`.
+2. `sign`: checks that the tag, `.gdh-version` and the build agree and that the tag is a
+   commit of `main`, then signs the closure with the release key and records the two
+   files' SHA-256.
+3. `verify`: the install test again, on the signed file, on a fresh runner that trusts
+   only the committed public key.
+4. `publish`: checks the files against the digests `sign` recorded; writes `SHA256SUMS`;
+   attests the three files; creates a **draft** release; compares the draft's file names
+   with the built ones and runs `gh attestation verify --deny-self-hosted-runners` on
+   each; **publishes**; then runs `gh release verify` and `gh release verify-asset`.
+
+**Who holds what** (`check_ci.py` enforces the last three columns):
+
+| Job | Runs the built programs | Signing key | Write access | `release` environment |
+|---|---|---|---|---|
+| `build` (the checks) | yes | no | no | no |
+| `sign` | no | yes | no | yes |
+| `verify` | yes | no | no | no |
+| `publish` | no | no | yes | yes |
+
+So nothing a build produced ever runs beside the key or the write token, and the job that
+can sign cannot publish. The `release` environment may be used only from `main` and from
+tags `v*-gdh-*`.
+
+**Who may create a version tag is the real limit on what can be released.** The `sign` job
+refuses a tag that is not a commit of `main`, which catches a tag put on a branch by
+mistake. It cannot stop someone with push access who tags a commit that has removed that
+check. A tag ruleset for `v*-gdh-*`, or a required reviewer on the `release` environment,
+would; neither is set.
 
 The attest step is in `gdh-hosted-release.yml` and must stay there. An attestation made
 inside a called workflow is signed as that workflow, and the toolkit's plain

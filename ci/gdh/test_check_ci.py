@@ -152,7 +152,8 @@ class TestCheckCi(unittest.TestCase):
 
     def test_a_second_secret_in_the_hosted_release_is_refused(self):
         tree = Tree(self)
-        tree.edit(HOSTED_RELEASE, "GH_TOKEN: ${{ github.token }}", "GH_TOKEN: ${{ secrets.PAT }}")
+        # In the signing job, which may read a secret: only the name is wrong.
+        tree.edit(HOSTED_RELEASE, "GITHUB_TOKEN: ${{ github.token }}", "GITHUB_TOKEN: ${{ secrets.PAT }}")
         self.assertOnly(tree.errors(), "references the secret PAT")
 
     def test_write_permission_in_the_hosted_checks_is_refused(self):
@@ -160,10 +161,36 @@ class TestCheckCi(unittest.TestCase):
         tree.edit(CHECKS, "permissions:\n  contents: read", "permissions:\n  contents: write")
         self.assertOnly(tree.errors(), "only gdh-hosted-release.yml may write")
 
-    def test_a_hosted_release_outside_the_release_environment_is_refused(self):
+    def test_the_signing_job_outside_the_release_environment_is_refused(self):
         tree = Tree(self)
         tree.edit(HOSTED_RELEASE, "    environment: release\n", "")
-        self.assertOnly(tree.errors(), "`release` environment")
+        self.assertOnly(tree.errors(), "job `sign` must run in the `release` environment")
+
+    def test_the_publishing_job_outside_the_release_environment_is_refused(self):
+        tree = Tree(self)
+        tree.edit(
+            HOSTED_RELEASE,
+            "    environment: release\n    permissions:\n      contents: write\n",
+            "    permissions:\n      contents: write\n",
+        )
+        self.assertOnly(tree.errors(), "job `publish` must run in the `release` environment")
+
+    def test_the_key_and_write_access_in_one_job_is_refused(self):
+        tree = Tree(self)
+        tree.edit(
+            HOSTED_RELEASE,
+            "    environment: release\n    permissions:\n      contents: read\n",
+            "    environment: release\n    permissions:\n      contents: write\n",
+        )
+        self.assertOnly(tree.errors(), "job `sign` holds the signing key and write access")
+
+    def test_a_job_that_runs_the_programs_holds_nothing(self):
+        """The verify job installs and runs what was built: no key, no write, no environment."""
+        body = check_ci.jobs((REPO / HOSTED_RELEASE).read_text(encoding="utf-8"))["verify"]
+        self.assertIn("test_install_closure.sh", body)
+        self.assertNotIn("secrets.", body)
+        self.assertNotIn(": write", body)
+        self.assertNotIn("environment:", body)
 
     def test_a_hosted_release_that_starts_by_itself_is_refused(self):
         tree = Tree(self)

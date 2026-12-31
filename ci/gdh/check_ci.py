@@ -96,6 +96,22 @@ def has_trigger(text: str, event: str) -> bool:
     return re.search(rf"^  {re.escape(event)}:", text, re.MULTILINE) is not None
 
 
+def jobs(text: str) -> dict[str, str]:
+    """Each job's text, by its id. Reads the layout these workflows use: `jobs:`
+    at the left margin, job ids indented two spaces."""
+    _, _, body = text.partition("\njobs:\n")
+    found: dict[str, str] = {}
+    current = None
+    for line in body.splitlines(keepends=True):
+        match = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        if match:
+            current = match.group(1)
+            found[current] = ""
+        elif current is not None:
+            found[current] += line
+    return found
+
+
 def check_hosted(root: Path) -> list[str]:
     """The rules for the workflows that run on GitHub's own runners."""
     errors: list[str] = []
@@ -132,8 +148,20 @@ def check_hosted(root: Path) -> list[str]:
                 f"{name}: write permission ({writes[0].strip()}); only {HOSTED_RELEASE_WORKFLOW} may write"
             )
         if name == HOSTED_RELEASE_WORKFLOW:
-            if not re.search(rf"^\s+environment:\s*{RELEASE_ENVIRONMENT}\s*$", text, re.MULTILINE):
-                errors.append(f"{name}: the release job must run in the `{RELEASE_ENVIRONMENT}` environment")
+            # The key and the write token are each held by one job, in the
+            # `release` environment, and never by the same job: the job that
+            # can sign cannot publish, and the job that can publish cannot
+            # sign. (The jobs that run the built programs hold neither.)
+            for job, body in jobs(text).items():
+                has_key = re.search(r"\$\{\{\s*secrets\.", body) is not None
+                has_write = re.search(r"^\s+[a-z-]+:\s*write\s*$", body, re.MULTILINE) is not None
+                in_environment = re.search(
+                    rf"^    environment:\s*{RELEASE_ENVIRONMENT}\s*$", body, re.MULTILINE
+                ) is not None
+                if (has_key or has_write) and not in_environment:
+                    errors.append(f"{name}: job `{job}` must run in the `{RELEASE_ENVIRONMENT}` environment")
+                if has_key and has_write:
+                    errors.append(f"{name}: job `{job}` holds the signing key and write access")
             # Started by hand only: a rehearsal on main, a release on a tag.
             for event in ("push", "pull_request", "schedule"):
                 if has_trigger(text, event):

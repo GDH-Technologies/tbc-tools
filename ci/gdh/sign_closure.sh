@@ -44,6 +44,24 @@ if [ "${#paths[@]}" -eq 0 ]; then
   echo "sign_closure.sh: $MANIFEST names no paths" >&2
   exit 1
 fi
+# The manifest comes from the build job, and its entries become arguments to a
+# nix command that holds the key: each must be a store path and nothing else,
+# and they must be exactly the paths the tar carries, so the key never signs a
+# path nobody listed.
+store_path='^/nix/store/[0-9a-df-np-sv-z]{32}-[A-Za-z0-9+._?=-]+$'
+for path in "${paths[@]}"; do
+  if [[ ! "$path" =~ $store_path ]]; then
+    echo "sign_closure.sh: the manifest names '$path', which is not a store path" >&2
+    exit 1
+  fi
+done
+listed="$(printf '%s\n' "${paths[@]}" | LC_ALL=C sort)"
+packed="$(sed -n 's/^StorePath: //p' "$cache"/*.narinfo | LC_ALL=C sort)"
+if [ "$listed" != "$packed" ]; then
+  echo "sign_closure.sh: the manifest's paths are not the tar's paths" >&2
+  diff <(echo "$listed") <(echo "$packed") >&2 || true
+  exit 1
+fi
 
 (cd "$cache" && find nar -type f -print0 | sort -z | xargs -0 sha256sum) > "$work/nars.before"
 if grep --quiet '^Sig:' "$cache"/*.narinfo; then
